@@ -1,6 +1,6 @@
 {
   "name": "@pi-postbox/extension",
-  "version": "0.5.23",
+  "version": "0.5.24",
   "description": "Pi extension that registers sessions with Pi Postbox and exposes write_question.",
   "type": "module",
   "main": "src/index.ts",
@@ -31,8 +31,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "0.80.10",
-    "@pi-postbox/protocol": "0.5.23",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@pi-postbox/protocol": "0.5.24",
     "typebox": "^1.1.38",
     "ws": "^8.23.0"
   },

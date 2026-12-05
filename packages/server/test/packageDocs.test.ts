@@ -113,7 +113,7 @@ describe("release packaging and operator docs", () => {
     const bin = root.bin as Record<string, unknown> | undefined;
     expect(packagePath(bin?.["pi-postbox-server"])).toBe("packages/server/dist/cli.js");
     expect(root.dependencies).toMatchObject({
-      "@earendil-works/pi-coding-agent": "0.80.10",
+      "@earendil-works/pi-coding-agent": "1.8.0",
       typebox: expect.any(String)
     });
     expect(root.dependencies).not.toHaveProperty("@pi-postbox/protocol");
