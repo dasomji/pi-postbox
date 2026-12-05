@@ -28,7 +28,8 @@ import {
   createAgentSession,
   getAgentDir,
   type CreateAgentSessionOptions,
-  type CreateAgentSessionResult
+  type CreateAgentSessionResult,
+  type PromptOptions
 } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
 import {
@@ -74,7 +75,7 @@ interface SessionLifecycle {
       expandPromptTemplates: false;
       source: "rpc";
       streamingBehavior?: "steer";
-      preflightResult?: (success: boolean) => void;
+      preflightResult?: PromptOptions["preflightResult"];
     }
   ): Promise<void>;
   abort(): Promise<void>;
@@ -568,10 +569,10 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
       expandPromptTemplates: false,
       source: "rpc",
       ...(streamingBehavior ? { streamingBehavior } : {}),
-      preflightResult: (success) => {
+      preflightResult: (disposition) => {
         if (notified) return;
         notified = true;
-        if (success) accept();
+        if (disposition === "started" || disposition === "queued") accept();
         else reject(new QuestionChatRuntimeError("runtime_failure", "Pi rejected the Question Chat turn before acceptance."));
       }
     });

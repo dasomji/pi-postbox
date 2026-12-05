@@ -1,4 +1,4 @@
-import { SessionManager, type CreateAgentSessionOptions, type CreateAgentSessionResult } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type CreateAgentSessionOptions, type CreateAgentSessionResult, type PromptOptions } from "@earendil-works/pi-coding-agent";
 import { rmSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
@@ -145,8 +145,8 @@ describe("Pi Question Chat runtime adapter", () => {
       activeManager = options.sessionManager;
       const session = {
         model: { provider: "test-provider", id: "source-model" },
-        prompt: vi.fn(async (_text: string, promptOptions: { preflightResult?: (success: boolean) => void }) => {
-          promptOptions.preflightResult?.(true);
+        prompt: vi.fn(async (_text: string, promptOptions: PromptOptions) => {
+          promptOptions.preflightResult?.("started");
         }),
         abort: vi.fn(async () => undefined),
         dispose: vi.fn()
@@ -552,23 +552,56 @@ describe("Pi Question Chat runtime adapter", () => {
     rmSync(fixture.root, {recursive: true, force: true});
   });
 
+  it("rejects handled SDK input without claiming a model turn started", async () => {
+    const fixture = createSourceFixture();
+    const fake = fakeCreateSession();
+    const prompt = vi.fn(async (_text: string, options: PromptOptions) => {
+      options.preflightResult?.("handled");
+    });
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      privateRoot: join(fixture.root, "private-chats"),
+      agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({provider, id}), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async (options) => {
+        const result = await fake.create(options);
+        result.session.prompt = prompt;
+        return result;
+      }
+    });
+    const runtime = await adapter.create({
+      requestId: "handled-input", ownerSessionId: "owner", source: freshSource(fixture.cwd)
+    });
+    const events: QuestionChatEvent[] = [];
+    runtime.subscribe((event) => events.push(event));
+    try {
+      await expect(runtime.send({clientCommandId: "handled", message: "Handled by Pi"}))
+        .rejects.toMatchObject({code: "runtime_failure"});
+      expect(runtime.snapshot.state).toBe("ready");
+      expect(runtime.snapshot.messages).toEqual([]);
+      expect(events).toEqual([]);
+    } finally {
+      await runtime.terminate();
+      rmSync(fixture.root, {recursive: true, force: true});
+    }
+  });
+
   it("sends an ordinary SDK prompt and exposes only normalized visible stream events", async () => {
     const fixture = createSourceFixture();
     let listener: ((event: any) => void) | undefined;
     let forkManager: SessionManager | undefined;
     let acceptFirstPrompt!: () => void;
     let promptCall = 0;
-    const prompt = vi.fn((_text: string, options: { preflightResult?: (success: boolean) => void }) => {
+    const prompt = vi.fn((_text: string, options: PromptOptions) => {
       promptCall += 1;
       if (promptCall === 1) {
         return new Promise<void>((resolve) => {
           acceptFirstPrompt = () => {
-            options.preflightResult?.(true);
+            options.preflightResult?.("started");
             resolve();
           };
         });
       }
-      options.preflightResult?.(true);
+      options.preflightResult?.("queued");
       return Promise.resolve();
     });
     const adapter = new PiQuestionChatRuntimeAdapter({
@@ -1138,9 +1171,9 @@ describe("Pi Question Chat runtime adapter", () => {
             listener = next;
             return vi.fn();
           },
-          prompt: vi.fn((_text: string, promptOptions: { preflightResult?: (success: boolean) => void }) =>
+          prompt: vi.fn((_text: string, promptOptions: PromptOptions) =>
             new Promise<void>((resolve) => {
-              acceptPrompt = () => promptOptions.preflightResult?.(true);
+              acceptPrompt = () => promptOptions.preflightResult?.("started");
               finishPrompt = resolve;
             })),
           abort,
@@ -1191,8 +1224,8 @@ describe("Pi Question Chat runtime adapter", () => {
     const fixture = createSourceFixture();
     let listener: ((event: any) => void) | undefined;
     let forkManager: SessionManager | undefined;
-    const prompt = vi.fn(async (_text: string, options: { preflightResult?: (success: boolean) => void }) => {
-      options.preflightResult?.(true);
+    const prompt = vi.fn(async (_text: string, options: PromptOptions) => {
+      options.preflightResult?.("started");
     });
     let finishAbort!: () => void;
     const abort = vi
@@ -1314,8 +1347,8 @@ describe("Pi Question Chat runtime adapter", () => {
     const fixture = createSourceFixture();
     let listener: ((event: any) => void) | undefined;
     let forkManager: SessionManager | undefined;
-    const prompt = vi.fn(async (_text: string, options: { preflightResult?: (success: boolean) => void }) => {
-      options.preflightResult?.(true);
+    const prompt = vi.fn(async (_text: string, options: PromptOptions) => {
+      options.preflightResult?.("started");
     });
     const adapter = new PiQuestionChatRuntimeAdapter({
       createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({provider, id}), hasConfiguredAuth: () => true }) as any,
