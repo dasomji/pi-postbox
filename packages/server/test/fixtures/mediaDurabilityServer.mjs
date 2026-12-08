@@ -25,7 +25,9 @@ function barrier(point, paths) {
   // This wait is a kill barrier, not timing-based test synchronization.
   const deadline = Date.now() + 30_000;
   const wait = new Int32Array(new SharedArrayBuffer(4));
-  while (process.ppid === parentPid && process.connected && Date.now() < deadline) {
+  // process.connected cannot change while this loop blocks the event loop; the
+  // reparenting check (ppid) and the hard deadline are what end an orphaned wait.
+  while (process.ppid === parentPid && Date.now() < deadline) {
     Atomics.wait(wait, 0, 0, 1000);
   }
   process.exit(1);

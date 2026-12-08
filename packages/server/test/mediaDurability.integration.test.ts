@@ -102,11 +102,15 @@ async function start(root: string, clock = Date.now()) {
   expect(Number(new URL(ready.url).port)).toBeGreaterThan(0);
   const { version } = JSON.parse(await readFile(resolve("packages/server/package.json"), "utf8"));
   const buildId = createRuntimeBuildId(version, resolve("packages/server/dist"));
-  const [serverSource, serverDist, protocolSource, protocolDist] = await Promise.all([
-    "packages/server/src", "packages/server/dist", "packages/protocol/src", "packages/protocol/dist"
-  ].map(newestMtime));
-  expect(serverDist).toBeGreaterThanOrEqual(serverSource);
-  expect(protocolDist).toBeGreaterThanOrEqual(protocolSource);
+  const [serverSource, serverDist, serverBuildInfo, protocolSource, protocolDist, protocolBuildInfo] = await Promise.all([
+    "packages/server/src", "packages/server/dist", "packages/server/tsconfig.tsbuildinfo",
+    "packages/protocol/src", "packages/protocol/dist", "packages/protocol/tsconfig.tsbuildinfo"
+  ].map(path => newestMtime(path).catch(() => 0)));
+  // An incremental tsc build that finds no output change refreshes only tsbuildinfo,
+  // so a touched-but-unchanged source is still a fresh build.
+  const staleBuild = "stale build: run `npm run build` (or `npm run build -w <package>`) before this test";
+  expect(Math.max(serverDist, serverBuildInfo), staleBuild).toBeGreaterThanOrEqual(serverSource);
+  expect(Math.max(protocolDist, protocolBuildInfo), staleBuild).toBeGreaterThanOrEqual(protocolSource);
   const newest = Math.max(serverSource, serverDist, protocolSource, protocolDist);
   expect(ready.startedAt).toBeGreaterThan(newest);
   const health = HealthResponseSchema.parse(await (await fetch(`${ready.url}/healthz`)).json());
