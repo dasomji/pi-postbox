@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPostboxApp, type ServerInstanceAwareApp } from "./app.js";
 import { getServerRuntimeIdentity } from "./runtimeIdentity.js";
+import { serviceMain } from "./service.js";
 import {
   cleanupProfileTarget,
   createProfileInstanceId,
@@ -257,6 +258,7 @@ export interface PostboxServerStatusReport {
   tailscale: Pick<PostboxTailscaleStatus, "state" | "diagnostic" | "remediation" | "httpsPort">;
   remoteConfig?: string;
   diagnostics: string[];
+  runtime?: { version: string; buildId: string; instanceId: string; protocolVersion: string };
 }
 
 const PROFILE_STATUS_TTL_MS = 60_000;
@@ -281,6 +283,7 @@ export async function collectPostboxServerStatus(
   const diagnostics: string[] = [];
   const record = await readStatusMetadataRecord(metadataPath, profile, diagnostics, options.nowMs);
   let target: ServerInstanceIdentity | undefined;
+  let version: string | undefined;
   let health: "ok" | "unreachable" | "unknown" = "unknown";
   if (record) {
     const updatedAtMs = Date.parse(record.updatedAt);
@@ -291,6 +294,7 @@ export async function collectPostboxServerStatus(
       const probe = await probePostboxHealth(record.url, candidate, options);
       if (probe.ok) {
         target = candidate;
+        version = probe.version;
         health = "ok";
       } else {
         health = "unreachable";
@@ -323,7 +327,10 @@ export async function collectPostboxServerStatus(
       httpsPort: tailscale.httpsPort
     },
     remoteConfig: tailnetUrl ? `export PI_POSTBOX_URL=${tailnetUrl}` : undefined,
-    diagnostics
+    diagnostics,
+    runtime: target && version ? {
+      version, buildId: target.buildId, instanceId: target.instanceId, protocolVersion: target.protocolVersion
+    } : undefined
   };
 }
 
@@ -332,6 +339,9 @@ function formatStatusText(report: PostboxServerStatusReport): string {
   lines.push(`Local URL: ${report.localUrl ?? "unavailable"}`);
   lines.push(`Profile: ${report.profile.id} (${report.profile.kind})`);
   lines.push(`Availability: ${report.availability} (health: ${report.health})`);
+  if (report.runtime) {
+    lines.push(`Runtime: version ${report.runtime.version}, build ${report.runtime.buildId}, protocol ${report.runtime.protocolVersion}, instance ${report.runtime.instanceId}`);
+  }
   lines.push(`Tailscale Serve: ${report.tailscale.state}${report.tailscale.diagnostic ? ` - ${report.tailscale.diagnostic}` : ""}`);
   if (report.tailnetUrl) lines.push(`Tailnet URL: ${report.tailnetUrl}`);
   if (report.remoteConfig) {
@@ -379,7 +389,7 @@ async function probePostboxHealth(
   localUrl: string,
   expectedInstance: ServerInstanceIdentity,
   options: Pick<CollectPostboxServerStatusOptions, "fetch" | "healthTimeoutMs"> = {}
-): Promise<{ ok: true } | { ok: false; code: string }> {
+): Promise<{ ok: true; version: string } | { ok: false; code: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.healthTimeoutMs ?? PROFILE_STATUS_HEALTH_TIMEOUT_MS);
   const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -408,7 +418,7 @@ async function probePostboxHealth(
       return { ok: false, code: "health-identity-mismatch" };
     }
 
-    return { ok: true };
+    return { ok: true, version: parsed.data.version };
   } catch {
     return { ok: false, code: "health-unreachable" };
   } finally {
@@ -439,6 +449,10 @@ export async function createCliPostboxApp(
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env): Promise<void> {
+  if (argv[0] === "service") {
+    await serviceMain(argv.slice(1), env);
+    return;
+  }
   const options = parseCliOptions(argv, env);
 
   if (options.command === "status") {

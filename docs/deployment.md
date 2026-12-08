@@ -55,6 +55,196 @@ The installed server uses the `production` profile: it binds to `127.0.0.1`, use
 
 After binding, startup tries automatic Tailnet-private Tailscale Serve for the configured bound port. It inspects `tailscale serve status --json` first and only mutates when the matching HTTPS port is free or already points at the same Postbox target. Disable this with `--no-tailscale` or `PI_POSTBOX_TAILSCALE=off`.
 
+## Production lifecycle (systemd or launchd)
+
+Use a supervisor for an always-available installation. Extension autostart is a
+convenience fallback: `spawn`/`unref` does not restart a crashed process or start
+one after reboot. Tailscale Serve retains its mapping independently; a missing
+backend can therefore return HTTP 502 even when the mapping looks correct.
+
+Install the global package with **Node >=22.19.0**, then inspect the definition:
+
+```bash
+npm install -g @wienerberliner/pi-postbox
+pi-postbox-server service install --dry-run
+pi-postbox-server service install
+pi-postbox-server service status
+```
+
+`service install|uninstall|status [--dry-run] [--force] [--no-tailscale]` renders
+for the current OS, writes/removes only the user service file (and creates the
+production working directory on install), and prints exact supervisor commands.
+It **never executes those commands**, opens SQLite, modifies images, or stops an
+existing process. `status` reports file ownership and inspection commands; it does
+not claim that a service is running. Dry runs write nothing. Reinstallation is
+idempotent. A foreign file requires inspection and `--force` to replace/remove;
+a symlink or non-regular service file is always refused.
+
+The definition pins the absolute executable of the running Node and the installed
+CLI, with explicit production profile, loopback host, port **32187**, state directory
+`~/.pi-postbox`, database `~/.pi-postbox/postbox.sqlite` and unchanged adjacent
+`.images` storage. It does not snapshot shell credentials or arbitrary
+`PI_POSTBOX_*` settings. `--no-tailscale` (or `PI_POSTBOX_TAILSCALE=off` when
+installing) persists the existing exposure opt-out. Otherwise Serve retains its
+best-effort, non-clobbering behavior. The fixed service PATH includes the Node
+bin directory and standard Linux/Homebrew binary locations for optional
+`tailscale` discovery. An unavailable Tailscale binary does not prevent local
+startup. Custom production ports/paths or other overrides require deliberate
+editing of the generated definition; keep extension discovery/config aligned.
+Reinstalling replaces such managed-file edits, so retain an operator copy.
+
+Before first enabling the service, identify any existing production listener with
+`pi-postbox-server status --json`, `/healthz`, and its PID/command line. Pause Pi
+mutations or temporarily set `PI_POSTBOX_AUTOSTART=off` in Pi to prevent fallback
+startup during the handoff. After confirming ownership, stop only that detached
+Postbox server with `curl -f -X POST http://127.0.0.1:32187/admin/shutdown` (direct
+loopback, no proxy), or SIGTERM its confirmed PID. Wait for it to exit before
+starting the supervisor. Never kill an unknown port owner. Once the service is
+healthy, Pi reuses its production metadata without spawning another backend;
+a racing child that loses the port does not override successful healthy discovery.
+
+### Linux: systemd user service
+
+The file is `$XDG_CONFIG_HOME/systemd/user/pi-postbox.service`, defaulting to
+`~/.config/systemd/user/pi-postbox.service`. No system Node or login-shell PATH is
+used. For example, a Node selected by mise is pinned as
+`/home/dev/.local/share/mise/installs/node/22.22.2/bin/node`, even if `/usr/bin/node`
+is too old. Keep this version installed until the definition is regenerated.
+
+Run the printed commands as the owning user (for example `dev`):
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now pi-postbox.service
+systemctl --user status pi-postbox.service
+journalctl --user -u pi-postbox.service -n 100 --no-pager
+```
+
+Enable lingering once so the user manager starts at boot and survives logout:
+
+```bash
+sudo loginctl enable-linger "$USER"
+loginctl show-user "$USER" -p Linger
+```
+
+Expect `Linger=yes`. `Restart=always`, `RestartSec=5`, and `WantedBy=default.target`
+restart exits (including crashes/OOM) and start the enabled service at boot.
+Explicit `systemctl --user stop` still stops it. Repeated startup errors retry
+without a start-limit lockout; inspect the journal for a bad path, full disk or
+occupied port. Output goes to journald, whose rotation/retention belongs to the
+host configuration, rather than an ever-growing `server.log`.
+
+### macOS: launchd LaunchAgent
+
+The file is `~/Library/LaunchAgents/com.pi-postbox.server.plist`. After install,
+run the printed commands; for a typical UID 501:
+
+```bash
+plutil -lint "$HOME/Library/LaunchAgents/com.pi-postbox.server.plist"
+launchctl enable gui/501/com.pi-postbox.server
+launchctl bootstrap gui/501 "$HOME/Library/LaunchAgents/com.pi-postbox.server.plist"
+launchctl kickstart -k gui/501/com.pi-postbox.server
+launchctl print gui/501/com.pi-postbox.server
+log show --last 1h --style compact --predicate 'process == "launchd" AND eventMessage CONTAINS "com.pi-postbox.server"'
+```
+
+Use the UID printed by the helper (or `id -u`), not necessarily 501. `RunAtLoad`
+and `KeepAlive` start/restart the backend within the user's GUI login session;
+a five-second throttle bounds crash retries. This survives Pi exit and starts
+again after reboot **when the user logs in**. A LaunchAgent does not run before
+login or survive GUI logout; a headless, pre-login macOS daemon requires a
+separately administered LaunchDaemon, outside this helper's scope.
+
+Node and CLI paths are absolute, including Homebrew/mise paths. Application stdout
+and stderr go to `/dev/null` so launchd cannot grow unbounded files. The `log`
+command above shows supervisor lifecycle events, **not application request logs**;
+OS logging/privacy settings may limit those events. For detailed startup errors,
+boot out the agent and run its printed absolute Node/CLI command in a terminal,
+then stop it and bootstrap the agent again. Do not start a second listener.
+
+### Verify identity, upgrade and rollback
+
+After every start/restart, verify both supervisor state and the actual backend:
+
+```bash
+curl --fail --silent http://127.0.0.1:32187/healthz
+pi-postbox-server status --json
+node --input-type=module -e 'import { getServerRuntimeIdentity } from "./packages/server/dist/runtimeIdentity.js"; console.log(getServerRuntimeIdentity())'
+```
+
+Run the last command from the **installed package root**, not an unrelated
+checkout. Match health `version` and content-specific `buildId` to this installed
+runtime, and match `profile`, `instance.instanceId`, URL, protocol and build to
+`~/.pi-postbox/active-local/server.json`. CLI status includes the validated runtime
+identity. For Linux, obtain the PID/start time with
+`systemctl --user show pi-postbox.service -p MainPID -p ExecMainStartTimestamp`;
+for macOS obtain `pid` with `launchctl print gui/<uid>/com.pi-postbox.server`.
+Inspect `ps -o pid,lstart,args -p <pid>` and confirm the start is newer than the
+installed CLI/build. An old build, a surviving Serve mapping or HTTP 200 alone
+is not proof that the upgraded executable is running. Also check the Tailnet
+`/healthz` URL after local verification.
+
+For upgrades (`pi update` and/or `npm install -g @wienerberliner/pi-postbox@<version>`):
+
+1. Record the current package version, runtime identity, Node path and service
+   definition; retain the old package version for rollback. Pause Pi mutations
+   and disable fallback autostart during maintenance.
+2. Stop the supervisor: Linux `systemctl --user stop pi-postbox.service`; macOS
+   `launchctl bootout gui/<uid>/com.pi-postbox.server`. Wait for the confirmed PID
+   to exit. If the running process was detached instead, stop that confirmed
+   process as described above.
+3. **Before upgrading or starting new code**, copy the stopped
+   `~/.pi-postbox/postbox.sqlite` and the complete
+   `~/.pi-postbox/postbox.sqlite.images` directory to a private, timestamped backup
+   outside the package/checkout. If present, keep SQLite `-wal`/`-shm` sidecars
+   together with that stopped snapshot. Preserve `config.json` and any configured
+   FCM credentials securely as well. Verify the copy (including SQLite integrity
+   and image contents) before proceeding. Never copy just the main database from
+   a running WAL connection. The database also contains browser push keys and
+   subscriptions; see [configuration backups](configuration.md#browser-push-keys-and-backups).
+4. Upgrade the Pi package and the CLI package that the service actually runs.
+   `pi update` alone does not update a separately installed global npm CLI.
+   Regenerate with `pi-postbox-server service install` using the intended Node;
+   repeat `--no-tailscale` if applicable. This is required when the Node or package
+   location changes, and keeps absolute paths current.
+5. Linux: `systemctl --user daemon-reload` then
+   `systemctl --user restart pi-postbox.service`. macOS: bootstrap the updated
+   plist and kickstart it using the freshly printed commands. Repeat all identity
+   checks above, restore Pi autostart if desired, and fully restart Pi after shared
+   protocol changes (reload after registration/tool-schema changes).
+
+For rollback, pause mutations and stop the supervisor first, install the recorded
+previous package version for both Pi and the service CLI, and regenerate its
+service definition. If the newer server migrated/wrote incompatible state,
+restore the **matching stopped database, sidecars and `.images` snapshot together**;
+retain the failed state separately and never merge snapshots or discard newer
+Questions silently. Restart with the platform commands and verify the old
+version/build and data. A code downgrade alone cannot undo a database migration.
+Neither install nor uninstall touches database content or Serve mappings.
+
+To remove supervision, stop/disable it first: Linux
+`systemctl --user disable --now pi-postbox.service`, or macOS
+`launchctl bootout gui/<uid>/com.pi-postbox.server` followed by
+`launchctl disable gui/<uid>/com.pi-postbox.server`. Then run
+`pi-postbox-server service uninstall` and, on Linux,
+`systemctl --user daemon-reload`. The production data remains available for a
+later reinstall or manual startup.
+
+### Detached fallback logs
+
+Extension autostart still supports casual use and recovery when no healthy server
+is available. On each actual spawn, an existing `~/.pi-postbox/server.log` of at
+least **5 MiB** is reduced to its newest 5 MiB in `server.log.1`, replacing the
+previous archive, and the active log is truncated before appending. This also
+caps oversized legacy logs without copying their full contents. Development uses
+the same policy in its isolated profile. Successful health polling no longer
+produces Fastify info request/completion records; health warnings/errors and other
+request logging remain enabled. Startup rotation is not a continuous disk quota:
+a long-running detached server can grow again between starts. Use supervision for
+long-lived production and journald retention on Linux; the macOS agent discards
+application output. Old detached log files are not deleted by the service helper;
+once no detached process owns them, operators can archive/remove them separately.
+
 ## Run in development (live HMR)
 
 For active development of the web UI or server, use the dev orchestrator instead of a built bundle:

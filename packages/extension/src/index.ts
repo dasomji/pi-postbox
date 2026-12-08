@@ -12,7 +12,7 @@ import {
 import { PostboxClient } from "./client/PostboxClient.js";
 import { registerPostboxFallbackCommands } from "./commands/localFallback.js";
 import { registerOpenPostboxCommand } from "./commands/openPostbox.js";
-import { ensurePostboxServerAutostarted, getPostboxAutostartFailureDiagnostic, postboxAutostartTimeoutMs } from "./autostart.js";
+import { acknowledgePostboxServerAvailable, ensurePostboxServerAutostarted, getPostboxAutostartFailureDiagnostic, postboxAutostartTimeoutMs } from "./autostart.js";
 import {
   resolveServerTarget,
   type ResolveServerTargetOptions,
@@ -529,6 +529,7 @@ async function registerResolvedTarget(
       questionChats
     });
     client = postboxClient;
+    acknowledgePostboxServerAvailable(profile);
     postboxClient.start();
     registrationAutoWakeCoordinator.recover();
     renderFooter();

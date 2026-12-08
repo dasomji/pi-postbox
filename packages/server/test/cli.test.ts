@@ -171,7 +171,8 @@ describe("pi-postbox-server profile CLI", () => {
       localUrl: `${address}/`,
       tailnetUrl: "https://coolify.tailnet.ts.net:41657",
       availability: "running",
-      health: "ok"
+      health: "ok",
+      runtime: { buildId: "test-build", instanceId: expect.any(String), version: expect.any(String), protocolVersion: PROTOCOL_VERSION }
     });
     expect(report.diagnostics).not.toContain(expect.stringContaining("production"));
     expect(inspectTailscale).toHaveBeenCalledWith({ localUrl: `${address}/`, profile: development.profile });

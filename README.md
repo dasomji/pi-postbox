@@ -107,6 +107,21 @@ bindings. This explicitly runs one addon's install command; it does not change
 repository or global install-script policy. npm 10/11 normally run this script
 during installation.
 
+For durable production startup, generate a systemd user service (Linux) or launchd
+LaunchAgent (macOS), then run its printed activation commands:
+
+```bash
+pi-postbox-server service install --dry-run
+pi-postbox-server service install
+pi-postbox-server service status
+```
+
+The helper pins Node >=22.19 and the installed CLI by absolute path, preserves the
+production port/data paths, and never starts/stops a service or opens the database.
+Linux requires user lingering for startup before login; the macOS agent starts
+at GUI login. See the [production lifecycle guide](https://github.com/dasomji/pi-postbox/blob/main/docs/deployment.md#production-lifecycle-systemd-or-launchd)
+for handoff from detached autostart, backups, logs, upgrades and rollback.
+
 ## Agent tool contracts
 
 Questions support ordered local image galleries on Web and Android.

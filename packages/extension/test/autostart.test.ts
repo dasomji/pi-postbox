@@ -160,6 +160,57 @@ afterEach(async () => {
 });
 
 describe("package-local Postbox server autostart", () => {
+  it("reuses a healthy supervised production server for a Question without spawning", async () => {
+    const env = await tempConfigEnv();
+    const productionContext = { ...createSessionContext([]), cwd: "/tmp" };
+    await writeMetadata(env, { role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL, updatedAt: new Date().toISOString() });
+    const health = healthFetch({
+      "http://127.0.0.1:3500/healthz": healthResponse({ role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL })
+    });
+    vi.stubGlobal("fetch", health.fetch);
+    const harness = createPiHarness();
+    postboxExtension(harness.pi);
+    await withProcessEnv(env, async () => {
+      harness.emit("session_start", {}, productionContext);
+      await vi.waitFor(() => expect(postboxClientMock.started).toBe(1));
+      const result = await harness.askTool.execute("call-supervised", askInput);
+      expect(result).toMatchObject({ details: { status: "pending" } });
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+      expect(getPostboxAutostartFailureDiagnostic(env)).toBeUndefined();
+    });
+  });
+
+  it.each(["before", "after"])("accepts a supervised production server when a competing child exits %s discovery", async (exitOrder) => {
+    vi.useFakeTimers();
+    const env = await tempConfigEnv({ PI_POSTBOX_AUTOSTART_TIMEOUT_MS: "5000" });
+    const health = healthFetch({
+      "http://127.0.0.1:3500/healthz": healthResponse({ role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL })
+    });
+    vi.stubGlobal("fetch", health.fetch);
+    const harness = createPiHarness();
+    postboxExtension(harness.pi);
+    await withProcessEnv(env, async () => {
+      harness.emit("session_start", {}, { ...createSessionContext(harness.statuses), cwd: "/tmp" });
+      await vi.waitFor(() => expect(harness.statuses).toContain("Postbox unavailable"));
+      const pending = harness.askTool.execute("call-bind-race", askInput);
+      await vi.waitFor(() => expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1));
+      const child = childProcessMock.children.at(-1)!;
+      const exit = () => {
+        // A Node CLI reports EADDRINUSE through exit 1, rather than spawn's error event.
+        child.exitCode = 1;
+        child.emit("exit", 1, null);
+      };
+      if (exitOrder === "before") exit();
+      await writeMetadata(env, { role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL, updatedAt: new Date().toISOString() });
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(pending).resolves.toMatchObject({ details: { status: "pending" } });
+      if (exitOrder === "after") exit();
+      expect(getPostboxAutostartFailureDiagnostic(env)).toBeUndefined();
+      expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+      expect(harness.statuses.join("\n")).not.toMatch(/autostart failed/i);
+    });
+  });
+
   it("ask_postbox with no reachable server spawns the package-local server, waits for healthy active-local metadata, registers, and sends the ask", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW_MS);
@@ -557,7 +608,7 @@ async function writeMetadata(
   env: NodeJS.ProcessEnv,
   record: { role: TestLocalRole; instanceId: string; url: string; updatedAt: string; protocolVersion?: string }
 ): Promise<void> {
-  const profile = resolveServerProfile({ env });
+  const profile = resolveServerProfile({ env, ...(record.role === "production" ? { cwd: "/tmp" } : {}) });
   await mkdir(dirname(profile.metadataPath), { recursive: true });
   await writeFile(
     profile.metadataPath,
@@ -575,7 +626,9 @@ async function writeMetadata(
 
 function healthResponse(localTarget: TestLocalTarget) {
   const profile = resolveServerProfile();
-  const profileIdentity = { kind: profile.kind, id: profile.id } as const;
+  const profileIdentity = localTarget.role === "production"
+    ? { kind: "production" as const, id: "production" }
+    : { kind: profile.kind, id: profile.id };
   return createHealthResponse({
     startedAtMs: NOW_MS - 1_000,
     nowMs: NOW_MS,
