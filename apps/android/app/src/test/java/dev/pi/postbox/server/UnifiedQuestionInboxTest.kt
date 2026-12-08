@@ -19,6 +19,33 @@ class UnifiedQuestionInboxTest {
     private fun stateJson() = kotlinx.serialization.json.Json { encodeDefaults = true }.encodeToString(StateSnapshot.serializer(), questionWorkflowState(listOf(singlePendingQuestion("same-id"))))
     private fun health(build: String = "a") = """{"ok":true,"service":"pi-postbox","version":"1.0.0","protocolVersion":"$version","buildId":"$build","profile":{"kind":"development","id":"test"}}"""
 
+    @Test fun foregroundRestartsKeepSelectionAndNeverDuplicateServerStreams() = runTest {
+        val servers = listOf(ConfiguredServer("https://mac.example/"), ConfiguredServer("https://host.example/"))
+        val streams = servers.map { TestStream() }
+        val models = servers.mapIndexed { index, server ->
+            QuestionWorkflowViewModel(server.baseUrl, object : PostboxProtocolClient {
+                override suspend fun fetchHealth(): HealthResponse = error("unused")
+                override suspend fun fetchState() = questionWorkflowState(listOf(singlePendingQuestion("same-id")))
+                override suspend fun answerRequest(requestId: String, payload: AskAnswerPayload) {}
+                override suspend fun cancelRequest(requestId: String, payload: AskCancelPayload) {}
+            }, streams[index], backgroundScope)
+        }
+        val inbox = UnifiedQuestionInbox(servers.zip(models))
+        inbox.start(); inbox.start()
+        streams.forEach { it.emit(PostboxStateStreamStatus.Connected(questionWorkflowState(listOf(singlePendingQuestion("same-id"))))) }
+        inbox.selectQuestion(servers[1].key("same-id"))
+        repeat(3) {
+            inbox.close(); inbox.close()
+            assertTrue(streams.all { it.active == 0 })
+            inbox.start(); inbox.start()
+            assertEquals(QuestionNavigationSelection.Question(servers[1].key("same-id")), inbox.state.navigationSelection)
+            assertSame(models[1], inbox.selectedWorkflow)
+        }
+        assertTrue(streams.all { it.active == 1 && it.maximumActive == 1 && it.starts == 4 })
+        inbox.dispose()
+        assertTrue(streams.all { it.active == 0 })
+    }
+
     @Test fun twoServersMergeIdenticalIdsRouteAnswersAndIsolateOfflineAndIncompatible() = runTest {
         val first = MockWebServer(); val second = MockWebServer()
         first.start(); second.start()
@@ -186,7 +213,10 @@ class UnifiedQuestionInboxTest {
 private class TestStream : PostboxStateStream {
     private val updates = MutableSharedFlow<PostboxStateStreamStatus>(replay = 1)
     override val states: SharedFlow<PostboxStateStreamStatus> = updates
-    override fun start() {}
-    override fun close() {}
+    var active = 0
+    var maximumActive = 0
+    var starts = 0
+    override fun start() { starts++; active++; maximumActive = maxOf(maximumActive, active) }
+    override fun close() { active = 0 }
     suspend fun emit(status: PostboxStateStreamStatus) { updates.emit(status) }
 }

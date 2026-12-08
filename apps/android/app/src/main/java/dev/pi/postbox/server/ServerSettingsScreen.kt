@@ -5,6 +5,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.pi.postbox.onboarding.*
@@ -27,8 +28,8 @@ fun ServerSettingsScreen(
 ) {
     androidx.activity.compose.BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
-    var url by remember { mutableStateOf("") }
-    var label by remember { mutableStateOf("") }
+    var url by rememberSaveable { mutableStateOf("") }
+    var label by rememberSaveable { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var mismatch by remember { mutableStateOf<dev.pi.postbox.protocol.ProtocolMismatch?>(null) }
@@ -39,7 +40,7 @@ fun ServerSettingsScreen(
         Text("Questions from all servers appear in one inbox. Each server keeps its own connection and shared Chat settings.")
         servers.forEach { server ->
             key(server.id) {
-                var editLabel by remember(server.label) { mutableStateOf(server.label) }
+                var editLabel by rememberSaveable(server.label) { mutableStateOf(server.label) }
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(server.baseUrl, style = MaterialTheme.typography.bodyMedium)

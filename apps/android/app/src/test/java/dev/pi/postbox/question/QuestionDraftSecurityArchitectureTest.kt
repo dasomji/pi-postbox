@@ -54,27 +54,18 @@ class QuestionDraftSecurityArchitectureTest {
         references.forEach { relativePath ->
             assertTrue(
                 "$relativePath must not access the Question-owned draft store",
-                relativePath == "dev/pi/postbox/MainActivity.kt" ||
+                relativePath == "dev/pi/postbox/server/ConnectedInboxViewModel.kt" ||
                     relativePath.startsWith("dev/pi/postbox/question/")
             )
         }
     }
 
     @Test
-    fun productionWorkflowUsesOneRememberedEncryptedDraftStore() {
-        val mainActivitySource = appSource("src/main/java/dev/pi/postbox/MainActivity.kt").readText()
-
-        assertTrue(
-            mainActivitySource.contains(
-                "val questionDraftStore = remember(appContext) {\n" +
-                    "        AndroidKeystoreQuestionDraftStore(appContext)\n" +
-                    "    }"
-            )
-        )
-        assertTrue(
-            Regex("draftStore\\s*=\\s*questionDraftStore")
-                .containsMatchIn(mainActivitySource)
-        )
+    fun productionWorkflowUsesOneRetainedEncryptedDraftStore() {
+        val ownerSource = appSource("src/main/java/dev/pi/postbox/server/ConnectedInboxViewModel.kt").readText()
+        assertTrue(ownerSource.contains("class ConnectedInboxViewModel(application: Application) : AndroidViewModel(application)"))
+        assertEquals(1, Regex("AndroidKeystoreQuestionDraftStore\\(application\\)").findAll(ownerSource).count())
+        assertTrue(Regex("draftStore\\s*=\\s*drafts").containsMatchIn(ownerSource))
     }
 
     private fun appSource(relativePath: String): File = File(findAppDirectory(), relativePath)

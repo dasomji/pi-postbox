@@ -131,10 +131,15 @@ private fun QuestionImageViewer(baseUrl: String, images: List<QuestionImage>, se
     fun navigate(delta: Int) { zoom = 1f; x = 0f; y = 0f; onSelect((selected + delta).coerceIn(images.indices)) }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         BackHandler(onBack = onClose)
+        // Both enabled white (21:1) and disabled gray (~9:1) remain legible on black.
+        val controlColors = ButtonDefaults.textButtonColors(
+            contentColor = Color.White,
+            disabledContentColor = Color(0xFFAAAAAA)
+        )
         Surface(color = Color.Black, contentColor = Color.White, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = onClose) { Text("Close image viewer") }
+                    TextButton(onClick = onClose, colors = controlColors) { Text("Close image viewer") }
                     Text("Image ${selected + 1} of ${images.size}", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()
@@ -165,9 +170,9 @@ private fun QuestionImageViewer(baseUrl: String, images: List<QuestionImage>, se
                 }
                 images[selected].caption?.let { Text(it, Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState())) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { navigate(-1) }, enabled = selected > 0) { Text("Previous image") }
-                    TextButton(onClick = { zoom = if (zoom == 1f) 2.5f else 1f; x = 0f; y = 0f }) { Text("Zoom ${(zoom * 100).toInt()}%") }
-                    TextButton(onClick = { navigate(1) }, enabled = selected < images.lastIndex) { Text("Next image") }
+                    TextButton(onClick = { navigate(-1) }, enabled = selected > 0, colors = controlColors) { Text("Previous image") }
+                    TextButton(onClick = { zoom = if (zoom == 1f) 2.5f else 1f; x = 0f; y = 0f }, colors = controlColors) { Text("Zoom ${(zoom * 100).toInt()}%") }
+                    TextButton(onClick = { navigate(1) }, enabled = selected < images.lastIndex, colors = controlColors) { Text("Next image") }
                 }
             }
         }

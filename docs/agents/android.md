@@ -14,7 +14,12 @@ checks health before state/actions/Chat/push/media and refuses incompatible endp
 Android keeps a verified server list and a unified inbox. The normalized URL is the
 stable server identity; Question, session and project navigation keys are qualified
 by that identity. Each server owns its own workflow, SSE stream and Chat owner.
-Offline/incompatible endpoints cannot block compatible peers. Answer drafts retain
+Offline/incompatible endpoints cannot block compatible peers. The Activity's
+`ConnectedInboxViewModel` retains inbox navigation and per-server owners across
+configuration changes; foreground lifecycle pauses their streams and ViewModel
+clearing disposes them. Settings destinations/forms and gallery position use
+SavedState, while Question Chat remains in memory. Notification navigation saves
+its pending/consumed state so recreation cannot replay the original launch intent. Answer drafts retain
 the existing URL + request ID encrypted keys. FCM payloads lack a server ID: resolve
 push hints against each server's fresh state, never infer source from a request ID.
 Notifications and prefetch caches must preserve peers when reconciling one server.

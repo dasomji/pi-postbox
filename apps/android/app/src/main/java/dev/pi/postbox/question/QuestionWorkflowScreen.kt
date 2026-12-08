@@ -149,8 +149,11 @@ fun QuestionWorkflowScreen(
     val coroutineScope = rememberCoroutineScope()
 
     BackHandler(
-        enabled = state.questionChat?.selectedTab == QuestionChatWorkspaceTab.CHAT,
-        onBack = { onHandleBack() }
+        enabled = drawerState.isOpen || state.questionChat?.selectedTab == QuestionChatWorkspaceTab.CHAT,
+        onBack = {
+            if (drawerState.isOpen) coroutineScope.launch { drawerState.close() }
+            else onHandleBack()
+        }
     )
 
     LaunchedEffect(
@@ -179,8 +182,9 @@ fun QuestionWorkflowScreen(
                 drawerShape = RectangleShape,
                 drawerContainerColor = PostalColors.surface,
                 modifier = Modifier
-                    .fillMaxWidth(0.85f)
-                    .widthIn(max = 352.dp)
+                    .widthIn(max = 360.dp)
+                    .fillMaxWidth()
+                    .testTag("navigation-drawer")
             ) {
                 NavigationSidebar(
                     state = state,
@@ -243,7 +247,10 @@ fun QuestionWorkflowScreen(
                     ) {
                         ConnectionNotice(state)
 
-                        state.terminalMessage?.let { message ->
+                        state.terminalMessage?.takeUnless {
+                            visibleQuestion?.requestId == it.requestId && visibleQuestion.terminalState != null &&
+                                state.navigationSelection is QuestionNavigationSelection.Question
+                        }?.let { message ->
                             PostalMessageCard(
                                 title = "Question resolved",
                                 body = message.message
@@ -538,8 +545,8 @@ private fun connectionStatusColor(connectionState: QuestionConnectionState): Col
 
 /**
  * Sidebar drawer mirroring the web dashboard: masthead on top, sessions and
- * their open questions grouped by project in the middle, server controls
- * pinned to the bottom.
+ * their open questions grouped by project, followed by server controls. The
+ * entire drawer scrolls so compact-height windows keep every destination reachable.
  */
 @Composable
 private fun NavigationSidebar(
@@ -557,7 +564,7 @@ private fun NavigationSidebar(
         buildSidebarGroups(state.sessions, state.pendingQuestions, state.snapshotTimestamp)
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("navigation-scroll")) {
         val queueSelected = state.navigationSelection == QuestionNavigationSelection.Queue
         Row(
             modifier = Modifier
@@ -586,9 +593,7 @@ private fun NavigationSidebar(
 
         Column(
             modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
