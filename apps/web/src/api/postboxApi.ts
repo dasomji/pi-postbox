@@ -43,7 +43,11 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
 
 export async function fetchSnapshot(signal?: AbortSignal): Promise<StateSnapshot> {
   const timeoutAbort = new AbortController();
-  const combinedSignal = signal ? AbortSignal.any([signal, timeoutAbort.signal]) : timeoutAbort.signal;
+  // Forward cancellation without AbortSignal.any (unavailable on older Safari).
+  // Keep forwarding through the body read even after the header deadline clears.
+  const forwardAbort = () => timeoutAbort.abort(signal?.reason);
+  if (signal?.aborted) forwardAbort();
+  else signal?.addEventListener("abort", forwardAbort, { once: true });
   let timeout: ReturnType<typeof setTimeout> | undefined;
   // Fetch resolves at response headers. Stop this deadline before reading the body:
   // a large snapshot on a healthy slow link must not trigger reconnect flapping.
@@ -54,12 +58,17 @@ export async function fetchSnapshot(signal?: AbortSignal): Promise<StateSnapshot
       timeoutAbort.abort(error);
     }, 4_000);
   });
-  const response = await Promise.race([
-    fetch("/api/state", { signal: combinedSignal }),
-    deadline
-  ]).finally(() => clearTimeout(timeout));
-  if (!response.ok) throw new Error(`State snapshot failed with ${response.status}`);
-  return StateSnapshotSchema.parse(await response.json());
+  try {
+    const response = await Promise.race([
+      fetch("/api/state", { signal: timeoutAbort.signal }),
+      deadline
+    ]).finally(() => clearTimeout(timeout));
+    if (!response.ok) throw new Error(`State snapshot failed with ${response.status}`);
+    return StateSnapshotSchema.parse(await response.json());
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", forwardAbort);
+  }
 }
 
 export async function fetchHistory(): Promise<HistoryResponse> {
