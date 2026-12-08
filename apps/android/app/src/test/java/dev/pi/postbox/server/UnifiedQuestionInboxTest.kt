@@ -48,7 +48,9 @@ class UnifiedQuestionInboxTest {
             val inbox = UnifiedQuestionInbox(listOf(a to models[0], b to models[1]))
             assertEquals(2, inbox.state.pendingQuestions.size)
             assertEquals(setOf(a.key("same-id"), b.key("same-id")), inbox.state.pendingQuestions.map { it.requestId }.toSet())
-            assertEquals(listOf("Mac", "Host"), inbox.state.pendingQuestions.map { it.serverLabel })
+            // Equal timestamps tie-break on the server-qualified key, which embeds the random port.
+            assertEquals(listOf(a.key("same-id"), b.key("same-id")).sorted(), inbox.state.pendingQuestions.map { it.requestId })
+            assertEquals(mapOf(a.key("same-id") to "Mac", b.key("same-id") to "Host"), inbox.state.pendingQuestions.associate { it.requestId to it.serverLabel })
             inbox.selectQuestion(a.key("same-id")); models[0].toggleOption("tailnet"); models[0].updateNote("Mac draft")
             streams[0].emit(PostboxStateStreamStatus.Disconnected("offline"))
             models[0].submitAnswer(); models[0].cancelQuestion()
