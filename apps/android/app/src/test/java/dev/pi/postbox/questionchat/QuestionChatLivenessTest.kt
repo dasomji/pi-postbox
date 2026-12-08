@@ -39,7 +39,7 @@ class QuestionChatLivenessTest {
         try {
             f.open(); f.call.heartbeat(); runCurrent()
             advanceTimeBy(30_000); f.call.event(); runCurrent()
-            advanceTimeBy(30_000); f.call.heartbeat(99); runCurrent()
+            advanceTimeBy(30_000); f.call.heartbeat(99); f.call.event("future"); runCurrent()
             advanceTimeBy(14_999); runCurrent(); assertFalse(f.call.cancelled)
             advanceTimeBy(1); runCurrent(); assertTrue(f.call.cancelled)
         } finally { f.close() }
@@ -190,6 +190,6 @@ class QuestionChatLivenessTest {
         override fun close() { closed = true }
         fun eof() { frames.close() }
         fun heartbeat(interval: Int = 15_000) { frames.trySend(QuestionChatSseFrame("heartbeat", """{"protocolVersion":"$protocolVersion","intervalMs":$interval}""")) }
-        fun event() { frames.trySend(QuestionChatSseFrame(null, """{"protocolVersion":"$protocolVersion","requestId":"ask","sequence":1,"type":"lifecycle","state":"ready"}""")) }
+        fun event(name: String? = null) { frames.trySend(QuestionChatSseFrame(name, """{"protocolVersion":"$protocolVersion","requestId":"ask","sequence":1,"type":"lifecycle","state":"ready"}""")) }
     }
 }

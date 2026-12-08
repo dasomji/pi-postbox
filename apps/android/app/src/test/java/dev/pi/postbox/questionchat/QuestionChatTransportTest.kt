@@ -312,7 +312,7 @@ class QuestionChatTransportTest {
             append("data: ")
             append(startedEvent)
             append("\n\n")
-            append("event: ignored\r")
+            append("event: message\r")
             append("data: {\r")
             append("data: \"protocolVersion\":\"${GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION}\",\"requestId\":\"ask-1\",\"sequence\":2,\"type\":\"assistant.text.delta\",\"messageId\":\"a-1\",\"text\":\"안녕하세요 🌍\"}\r\r")
         }

@@ -108,6 +108,7 @@ class OkHttpQuestionChatEventTransport internal constructor(
                             break
                         } ?: break
                         try {
+                            if (frame.name != null && frame.name != "message" && frame.name != "heartbeat") continue
                             if (frame.name == "heartbeat") {
                                 compatibilityGate.decodeVersioned(frame.data, ProtocolMessageSource.QUESTION_CHAT_STREAM) {
                                     val heartbeat = parseJsonObject(it)
@@ -221,7 +222,7 @@ private class QuestionChatSseParser(
                     dataBytes = 0
                     continue
                 }
-                if (eventName == null || eventName in setOf("ignored", "message", "heartbeat")) {
+                if (eventName == null || eventName in setOf("message", "heartbeat")) {
                     return QuestionChatSseFrame(eventName, dataLines.joinToString("\n"))
                 }
                 eventName = null
