@@ -1,8 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import type { StateBroadcaster } from "../services/broadcaster.js";
 import { POSTBOX_PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION, withProtocolVersion } from "../protocol.js";
+import { trackSseConnections } from "../services/sseConnections.js";
 
 export async function registerSseRoutes(app: FastifyInstance, broadcaster: StateBroadcaster): Promise<void> {
+  const trackConnection = trackSseConnections(app);
   app.get("/api/state/events", async (request, reply) => {
     reply.hijack();
     reply.raw.writeHead(200, {
@@ -28,6 +30,6 @@ export async function registerSseRoutes(app: FastifyInstance, broadcaster: State
       unsubscribe();
     };
 
-    request.raw.once("close", cleanup);
+    trackConnection(reply.raw, cleanup);
   });
 }

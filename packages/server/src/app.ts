@@ -202,11 +202,25 @@ export async function createPostboxApp(options: CreatePostboxAppOptions = {}): P
   const expiryTimer = expirySweepMs > 0 ? setInterval(expireDueAndBroadcast, expirySweepMs) : undefined;
   expiryTimer?.unref?.();
 
-  app.addHook("onClose", async () => {
+  let shuttingDown = false;
+  app.addHook("preClose", async () => {
+    shuttingDown = true;
     if (expiryTimer) clearInterval(expiryTimer);
+    // Release HTTP Chat commands awaiting the extension before server.close().
+    // SSE routes and @fastify/websocket also drain their connections in preClose.
+    questionChatRelay.close();
+  });
+
+  app.addHook("onSend", async (_request, reply, payload) => {
+    // Commands released by preClose may finish after server.close() has already
+    // swept idle sockets. Don't leave those responses alive on HTTP keep-alive.
+    if (shuttingDown) reply.header("Connection", "close");
+    return payload;
+  });
+
+  app.addHook("onClose", async () => {
     broadcaster.close();
     requestStore.close();
-    questionChatRelay.close();
     sessionStore.close();
     db.close();
     if (temporaryMedia) rmSync(temporaryMedia, { recursive: true, force: true });

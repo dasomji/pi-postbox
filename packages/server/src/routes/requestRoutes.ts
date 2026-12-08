@@ -20,6 +20,7 @@ import type { StateBroadcaster } from "../services/broadcaster.js";
 import type { QuestionChatRelay } from "../services/questionChatRelay.js";
 import { RequestStore, RequestStoreError } from "../services/requestStore.js";
 import type { SessionStore } from "../services/sessionStore.js";
+import { trackSseConnections } from "../services/sseConnections.js";
 
 export async function registerRequestRoutes(
   app: FastifyInstance,
@@ -28,6 +29,7 @@ export async function registerRequestRoutes(
   expireDue: () => unknown = () => undefined,
   questionChat?: { relay: QuestionChatRelay; sessionStore: SessionStore; settingsStore: SettingsStore }
 ): Promise<void> {
+  const trackConnection = trackSseConnections(app);
   app.get<{ Params: { requestId: string }; Querystring: { cursor?: string } }>("/api/requests/:requestId/history", async (request, reply) => {
     try { return requestStore.getQuestionHistoryPage({ questionId: request.params.requestId, view: "full", cursor: request.query.cursor, pageSize: 20 }); }
     catch (error) { return sendRequestError(reply, error); }
@@ -162,11 +164,11 @@ export async function registerRequestRoutes(
     });
     reply.raw.write(": question-chat-connected\n\n");
     const unsubscribe = questionChat!.relay.subscribe(state.snapshot!.requestId, (event) => {
-      if (!reply.raw.destroyed) {
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.write(`data: ${JSON.stringify(withProtocolVersion(event as unknown as Record<string, unknown>))}\n\n`);
       }
     });
-    request.raw.once("close", unsubscribe);
+    trackConnection(reply.raw, unsubscribe);
   });
 }
 
