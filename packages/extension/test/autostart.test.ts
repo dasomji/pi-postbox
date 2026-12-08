@@ -125,7 +125,8 @@ vi.mock("../src/client/PostboxClient.js", async (importOriginal) => {
   };
 });
 
-import { getPostboxAutostartFailureDiagnostic } from "../src/autostart.js";
+import { ensurePostboxServerAutostarted, getPostboxAutostartFailureDiagnostic } from "../src/autostart.js";
+import { managedProductionServicePath } from "../src/managedService.js";
 import postboxExtension, { startRegistration } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -160,6 +161,44 @@ afterEach(async () => {
 });
 
 describe("package-local Postbox server autostart", () => {
+  it("waits through a managed production service restart without spawning a detached replacement", async () => {
+    vi.useFakeTimers();
+    const env = await tempConfigEnv({ PI_POSTBOX_AUTOSTART_TIMEOUT_MS: "5000" });
+    const servicePath = managedProductionServicePath(env)!;
+    await mkdir(dirname(servicePath), { recursive: true });
+    await writeFile(servicePath, process.platform === "linux" ? "# Managed by pi-postbox-server service v1\n" : "<!-- Managed by pi-postbox-server service v1 -->\n");
+    const health = healthFetch({
+      "http://127.0.0.1:3500/healthz": healthResponse({ role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL })
+    });
+    vi.stubGlobal("fetch", health.fetch);
+    const harness = createPiHarness();
+    postboxExtension(harness.pi);
+    await withProcessEnv(env, async () => {
+      harness.emit("session_start", {}, { ...createSessionContext(harness.statuses), cwd: "/tmp" });
+      await vi.waitFor(() => expect(harness.statuses).toContain("Postbox unavailable"));
+      const pending = harness.askTool.execute("call-managed-restart", askInput);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+      await writeMetadata(env, { role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL, updatedAt: new Date().toISOString() });
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(pending).resolves.toMatchObject({ details: { status: "pending" } });
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+    });
+  });
+
+  it("does not treat a foreign service file as ownership, and leaves development autostart independent", async () => {
+    const env = await tempConfigEnv();
+    const servicePath = managedProductionServicePath(env)!;
+    await mkdir(dirname(servicePath), { recursive: true });
+    await writeFile(servicePath, "someone else's service\n");
+    const production = resolveServerProfile({ env, cwd: "/tmp" });
+    expect(ensurePostboxServerAutostarted(env, { profile: production }).status).toBe("started");
+    await writeFile(servicePath, process.platform === "linux" ? "# Managed by pi-postbox-server service v1\n" : "<!-- Managed by pi-postbox-server service v1 -->\n");
+    expect(ensurePostboxServerAutostarted(env, { profile: production }).status).toBe("supervised");
+    const development = resolveServerProfile({ env: { ...env, PI_POSTBOX_CONFIG_PATH: join(env.HOME!, "dev", "config.json") } });
+    expect(ensurePostboxServerAutostarted(env, { profile: development }).status).toBe("started");
+  });
+
   it("reuses a healthy supervised production server for a Question without spawning", async () => {
     const env = await tempConfigEnv();
     const productionContext = { ...createSessionContext([]), cwd: "/tmp" };
@@ -537,7 +576,7 @@ describe("package-local Postbox server autostart", () => {
 async function tempConfigEnv(extra: NodeJS.ProcessEnv = {}): Promise<NodeJS.ProcessEnv> {
   const dir = await mkdtemp(join(tmpdir(), "pi-postbox-autostart-"));
   tempDirs.push(dir);
-  return { ...extra, PI_POSTBOX_CONFIG_PATH: join(dir, "config.json") };
+  return { HOME: dir, XDG_CONFIG_HOME: join(dir, "xdg-config"), ...extra, PI_POSTBOX_CONFIG_PATH: join(dir, "config.json") };
 }
 
 function createPiHarness() {
@@ -584,6 +623,8 @@ function createSessionContext(statuses: string[]) {
 
 async function withProcessEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>): Promise<T> {
   const keys = [
+    "HOME",
+    "XDG_CONFIG_HOME",
     "PI_POSTBOX_CONFIG_PATH",
     "PI_POSTBOX_CONFIG_DIR",
     "PI_POSTBOX_URL",

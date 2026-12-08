@@ -4,9 +4,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveServerProfile, type ResolvedServerProfile } from "./serverProfile.js";
 import { openAutostartLog } from "./autostartLog.js";
+import { hasManagedProductionService } from "./managedService.js";
 
 export interface PostboxAutostartResult {
-  status: "started" | "already-started" | "disabled" | "failed";
+  status: "started" | "already-started" | "supervised" | "disabled" | "failed";
   diagnostic: string;
 }
 
@@ -57,9 +58,10 @@ export function acknowledgePostboxServerAvailable(profile: ResolvedServerProfile
 }
 
 export function getPostboxAutostartStatus(env: NodeJS.ProcessEnv = process.env): PostboxAutostartStatusSnapshot {
+  const profile = resolveServerProfile({ env });
   const existing = autostartedByConfigBase.get(autostartKey(env));
   return {
-    enabled: !isPostboxAutostartDisabled(env),
+    enabled: !isPostboxAutostartDisabled(env) && !(profile.kind === "production" && hasManagedProductionService(env)),
     startedByThisSession: !!existing && isSpawnedChildStillRunning(existing.child)
   };
 }
@@ -76,6 +78,12 @@ export function ensurePostboxServerAutostarted(
   }
 
   const profile = options.profile ?? resolveServerProfile({ env });
+  if (profile.kind === "production" && hasManagedProductionService(env)) {
+    return {
+      status: "supervised",
+      diagnostic: "A managed production service is installed. Waiting for its healthy server; restart/inspect the service if unavailable. Detached autostart is suppressed."
+    };
+  }
   const key = profile.stateDir;
   const existing = autostartedByConfigBase.get(key);
   if (existing && isSpawnedChildStillRunning(existing.child)) {

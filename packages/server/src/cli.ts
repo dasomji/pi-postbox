@@ -17,6 +17,8 @@ import { fileURLToPath } from "node:url";
 import { createPostboxApp, type ServerInstanceAwareApp } from "./app.js";
 import { getServerRuntimeIdentity } from "./runtimeIdentity.js";
 import { serviceMain } from "./service.js";
+import { createServer } from "node:net";
+import { capServiceStderrLog } from "./serviceLog.js";
 import {
   cleanupProfileTarget,
   createProfileInstanceId,
@@ -49,6 +51,7 @@ export interface CliOptions {
   sessionHideOfflineAfterMs?: number;
   sessionRetentionMs?: number;
   fcmServiceAccountPath?: string;
+  serviceStderrLogPath?: string;
 }
 
 export function defaultCliDatabasePath(stateDir = join(homedir(), ".pi-postbox")): string {
@@ -131,7 +134,8 @@ export function parseCliOptions(argv: string[], env: NodeJS.ProcessEnv): CliOpti
     sessionHideOfflineAfterMs,
     sessionRetentionMs,
     fcmServiceAccountPath:
-      getFlagValue("--fcm-service-account") ?? env.PI_POSTBOX_FCM_SERVICE_ACCOUNT ?? defaultFcmServiceAccountPath(profileStateDir)
+      getFlagValue("--fcm-service-account") ?? env.PI_POSTBOX_FCM_SERVICE_ACCOUNT ?? defaultFcmServiceAccountPath(profileStateDir),
+    serviceStderrLogPath: getFlagValue("--service-stderr-log")
   };
 }
 
@@ -461,6 +465,11 @@ export async function main(argv = process.argv.slice(2), env = process.env): Pro
     return;
   }
 
+  if (options.serviceStderrLogPath) capServiceStderrLog(options.serviceStderrLogPath);
+  // Refuse an occupied port before opening/migrating SQLite. In particular a
+  // supervisor retry must never migrate beneath an already-running older server.
+  await assertConfiguredPortAvailable(options.host, options.port);
+
   let shuttingDown = false;
   async function requestShutdown(): Promise<void> {
     if (shuttingDown) return;
@@ -504,6 +513,15 @@ export async function main(argv = process.argv.slice(2), env = process.env): Pro
   } else {
     console.log("Tailscale Serve: disabled by --no-tailscale or PI_POSTBOX_TAILSCALE=off");
   }
+}
+
+export async function assertConfiguredPortAvailable(host: string, port: number): Promise<void> {
+  if (port === 0) return;
+  await new Promise<void>((resolve, reject) => {
+    const probe = createServer((socket) => socket.destroy());
+    probe.once("error", reject);
+    probe.listen({ host, port, exclusive: true }, () => probe.close((error) => error ? reject(error) : resolve()));
+  });
 }
 
 export function isCliEntrypoint(moduleUrl: string, argv1: string | undefined): boolean {

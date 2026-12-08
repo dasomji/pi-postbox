@@ -107,14 +107,20 @@ bindings. This explicitly runs one addon's install command; it does not change
 repository or global install-script policy. npm 10/11 normally run this script
 during installation.
 
-For durable production startup, generate a systemd user service (Linux) or launchd
-LaunchAgent (macOS), then run its printed activation commands:
+### Durable production service
+
+For durable production startup, use the same Pi-installed package to generate a
+systemd user service (Linux) or launchd LaunchAgent (macOS), then run its printed
+activation commands. A second global npm copy is optional:
 
 ```bash
-pi-postbox-server service install --dry-run
-pi-postbox-server service install
-pi-postbox-server service status
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service install --dry-run
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service install
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service status
 ```
+
+With this single-copy setup, upgrade with `pi update` and restart the service after
+making the stopped backup described in the deployment guide.
 
 The helper pins Node >=22.19 and the installed CLI by absolute path, preserves the
 production port/data paths, and never starts/stops a service or opens the database.

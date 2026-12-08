@@ -62,26 +62,43 @@ convenience fallback: `spawn`/`unref` does not restart a crashed process or star
 one after reboot. Tailscale Serve retains its mapping independently; a missing
 backend can therefore return HTTP 502 even when the mapping looks correct.
 
-Install the global package with **Node >=22.19.0**, then inspect the definition:
+Use **Node >=22.19.0** and the same package copy installed for Pi. A global npm
+installation is optional; the usual `pi install` copy can install its service directly:
 
 ```bash
-npm install -g @wienerberliner/pi-postbox
-pi-postbox-server service install --dry-run
-pi-postbox-server service install
-pi-postbox-server service status
+pi install npm:@wienerberliner/pi-postbox
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service install --dry-run
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service install
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service status
 ```
 
-`service install|uninstall|status [--dry-run] [--force] [--no-tailscale]` renders
+Use the actual package path if your Pi installation uses another location. In the
+commands below, `pi-postbox-server` means this same CLI (invoke it with `node` and
+its full path if it is not on PATH). Installation from a development checkout is
+refused unless `--force` is supplied; this avoids tying production to disposable
+worktree build output. `--force` prints a warning and deliberately overrides this
+boundary as well as foreign-file protection.
+
+`service install|uninstall|status [--dry-run] [--force] [--no-tailscale] [--node /absolute/path/to/node]` renders
 for the current OS, writes/removes only the user service file (and creates the
-production working directory on install), and prints exact supervisor commands.
+production working directory and macOS log directory on install), and prints
+exact supervisor commands.
 It **never executes those commands**, opens SQLite, modifies images, or stops an
 existing process. `status` reports file ownership and inspection commands; it does
-not claim that a service is running. Dry runs write nothing. Reinstallation is
-idempotent. A foreign file requires inspection and `--force` to replace/remove;
+not claim that a service is running. It warns if a managed definition differs
+from the current render or its pinned Node/CLI paths are missing/inaccessible.
+Dry runs write nothing. Reinstallation is idempotent and prints restart commands
+for an existing managed definition (systemd restart; launchd bootout/bootstrap). A foreign file requires inspection and `--force` to replace/remove;
 a symlink or non-regular service file is always refused.
 
-The definition pins the absolute executable of the running Node and the installed
-CLI, with explicit production profile, loopback host, port **32187**, state directory
+The definition pins the absolute Node executable and installed CLI. Homebrew
+Cellar Node paths are mapped to the stable `/opt/homebrew/opt/<formula>/bin/node`
+(or `/usr/local/opt/...`) only when that symlink resolves to the same binary.
+Use `--node /absolute/path/to/node` to retain another deliberate stable symlink
+or runtime path; the helper executes that Node to verify its version. A versioned
+mise path must remain installed until you regenerate the definition before pruning
+it. Homebrew can still remove a formula or advance its runtime; run service status
+and identity checks after runtime upgrades. The service uses an explicit production profile, loopback host, port **32187**, state directory
 `~/.pi-postbox`, database `~/.pi-postbox/postbox.sqlite` and unchanged adjacent
 `.images` storage. It does not snapshot shell credentials or arbitrary
 `PI_POSTBOX_*` settings. `--no-tailscale` (or `PI_POSTBOX_TAILSCALE=off` when
@@ -102,6 +119,12 @@ loopback, no proxy), or SIGTERM its confirmed PID. Wait for it to exit before
 starting the supervisor. Never kill an unknown port owner. Once the service is
 healthy, Pi reuses its production metadata without spawning another backend;
 a racing child that loses the port does not override successful healthy discovery.
+While an owned service definition exists, production extension autostart is
+suppressed even during supervisor restart windows; Pi waits for healthy metadata
+instead. A stopped/disabled/broken installed service therefore needs operator
+repair or uninstall to restore detached fallback. Development autostart is
+independent. CLI startup also checks the configured port before opening/migrating
+SQLite, so retries against an already occupied port stop before database migration.
 
 ### Linux: systemd user service
 
@@ -110,6 +133,16 @@ The file is `$XDG_CONFIG_HOME/systemd/user/pi-postbox.service`, defaulting to
 used. For example, a Node selected by mise is pinned as
 `/home/dev/.local/share/mise/installs/node/22.22.2/bin/node`, even if `/usr/bin/node`
 is too old. Keep this version installed until the definition is regenerated.
+`WorkingDirectory=` is an unquoted absolute path; only percent specifiers are
+escaped there. ExecStart arguments have their separate systemd quoting.
+
+**XDG caveat:** the installer and extension use their current `XDG_CONFIG_HOME`.
+The systemd user manager gets its environment at session/manager startup, so a
+shell-only XDG override may place the unit outside the manager's search path.
+Keep the manager, installer and Pi environments aligned (including after reboot),
+or use the default `~/.config`. Confirm discovery with
+`systemctl --user show pi-postbox.service -p FragmentPath`. Changing XDG later can
+also hide the ownership marker from Pi and re-enable detached fallback.
 
 Run the printed commands as the owning user (for example `dev`):
 
@@ -155,12 +188,19 @@ again after reboot **when the user logs in**. A LaunchAgent does not run before
 login or survive GUI logout; a headless, pre-login macOS daemon requires a
 separately administered LaunchDaemon, outside this helper's scope.
 
-Node and CLI paths are absolute, including Homebrew/mise paths. Application stdout
-and stderr go to `/dev/null` so launchd cannot grow unbounded files. The `log`
-command above shows supervisor lifecycle events, **not application request logs**;
-OS logging/privacy settings may limit those events. For detailed startup errors,
-boot out the agent and run its printed absolute Node/CLI command in a terminal,
-then stop it and bootstrap the agent again. Do not start a second listener.
+Node and CLI paths are absolute, including stable Homebrew/mise paths as described
+above. Stdout goes to `/dev/null`; stderr goes to the private
+`~/Library/Logs/pi-postbox/server.err.log` (the helper creates its directory).
+Read it with `tail -n 100 ~/Library/Logs/pi-postbox/server.err.log` for application
+startup errors. The CLI tightens its mode to 0600 and truncates it at startup when
+it reaches 5 MiB, keeping launchd's already-open stderr descriptor valid. This
+bounds repeated crash-start logs; it is not a continuous quota for a long-running
+process. Stop the agent before manually archiving/truncating an unusually busy log,
+then bootstrap it again. The `log` command above shows supervisor lifecycle events,
+including executable-not-found failures that happen before Node can write stderr;
+OS logging/privacy settings may limit those events. For detailed interactive
+diagnostics, boot out the agent and run its printed absolute Node/CLI command in a
+terminal, then stop it and bootstrap the agent again. Do not start a second listener.
 
 ### Verify identity, upgrade and rollback
 
@@ -184,7 +224,9 @@ installed CLI/build. An old build, a surviving Serve mapping or HTTP 200 alone
 is not proof that the upgraded executable is running. Also check the Tailnet
 `/healthz` URL after local verification.
 
-For upgrades (`pi update` and/or `npm install -g @wienerberliner/pi-postbox@<version>`):
+For the recommended single-copy installation, upgrade is `pi update` followed by
+a service restart. Use this maintenance sequence so the stopped snapshot precedes
+any migration:
 
 1. Record the current package version, runtime identity, Node path and service
    definition; retain the old package version for rollback. Pause Pi mutations
@@ -202,11 +244,12 @@ For upgrades (`pi update` and/or `npm install -g @wienerberliner/pi-postbox@<ver
    and image contents) before proceeding. Never copy just the main database from
    a running WAL connection. The database also contains browser push keys and
    subscriptions; see [configuration backups](configuration.md#browser-push-keys-and-backups).
-4. Upgrade the Pi package and the CLI package that the service actually runs.
-   `pi update` alone does not update a separately installed global npm CLI.
-   Regenerate with `pi-postbox-server service install` using the intended Node;
-   repeat `--no-tailscale` if applicable. This is required when the Node or package
-   location changes, and keeps absolute paths current.
+4. Run `pi update`; the service points at that Pi-installed package's CLI, so both
+   advance together. If you chose a separate global npm copy, update it as well
+   (`npm install -g @wienerberliner/pi-postbox@<version>`); `pi update` does not update
+   a separate CLI. Run service status to check drift/missing paths. Regenerate with
+   the same package's `service install` using the intended Node when paths or the
+   definition change; repeat `--node` and `--no-tailscale` if applicable.
 5. Linux: `systemctl --user daemon-reload` then
    `systemctl --user restart pi-postbox.service`. macOS: bootstrap the updated
    plist and kickstart it using the freshly printed commands. Repeat all identity
@@ -214,7 +257,7 @@ For upgrades (`pi update` and/or `npm install -g @wienerberliner/pi-postbox@<ver
    protocol changes (reload after registration/tool-schema changes).
 
 For rollback, pause mutations and stop the supervisor first, install the recorded
-previous package version for both Pi and the service CLI, and regenerate its
+previous Pi package version (and separate CLI, if used), and regenerate its
 service definition. If the newer server migrated/wrote incompatible state,
 restore the **matching stopped database, sidecars and `.images` snapshot together**;
 retain the failed state separately and never merge snapshots or discard newer
@@ -233,7 +276,7 @@ later reinstall or manual startup.
 ### Detached fallback logs
 
 Extension autostart still supports casual use and recovery when no healthy server
-is available. On each actual spawn, an existing `~/.pi-postbox/server.log` of at
+or managed production service definition is available. On each actual spawn, an existing `~/.pi-postbox/server.log` of at
 least **5 MiB** is reduced to its newest 5 MiB in `server.log.1`, replacing the
 previous archive, and the active log is truncated before appending. This also
 caps oversized legacy logs without copying their full contents. Development uses
@@ -241,8 +284,9 @@ the same policy in its isolated profile. Successful health polling no longer
 produces Fastify info request/completion records; health warnings/errors and other
 request logging remain enabled. Startup rotation is not a continuous disk quota:
 a long-running detached server can grow again between starts. Use supervision for
-long-lived production and journald retention on Linux; the macOS agent discards
-application output. Old detached log files are not deleted by the service helper;
+long-lived production and journald retention on Linux; the macOS agent keeps
+startup-capped stderr and discards stdout. Existing legacy detached logs have their
+permissions tightened to 0600 on startup. Old detached log files are not deleted by the service helper;
 once no detached process owns them, operators can archive/remove them separately.
 
 ## Run in development (live HMR)

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, ftruncateSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
 export const AUTOSTART_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
@@ -12,6 +12,7 @@ export function openAutostartLog(path: string, maxBytes = AUTOSTART_LOG_MAX_BYTE
   try {
     const stat = fstatSync(descriptor);
     if (!stat.isFile()) throw new Error("Autostart log must be a regular file");
+    fchmodSync(descriptor, 0o600);
     if (stat.size >= maxBytes) {
       const tail = Buffer.alloc(maxBytes);
       const count = readSync(descriptor, tail, 0, tail.length, stat.size - maxBytes);

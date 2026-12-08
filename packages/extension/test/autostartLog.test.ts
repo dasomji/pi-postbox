@@ -28,6 +28,14 @@ describe("detached autostart log", () => {
     expect(await readdir(join(path, ".."))).toEqual(["server.log"]);
   });
 
+  it("tightens the permissions of an existing legacy log without changing its contents", async () => {
+    const path = await fixture();
+    await writeFile(path, "legacy private output", { mode: 0o644 });
+    closeSync(openAutostartLog(path));
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    expect(await readFile(path, "utf8")).toBe("legacy private output");
+  });
+
   it("caps a legacy oversized archive to its newest bytes and replaces only one generation", async () => {
     const path = await fixture();
     await writeFile(path, `${"legacy".repeat(10_000)}tail0123456789`);
