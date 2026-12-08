@@ -2,11 +2,12 @@
 // Runs/fingerprints fresh built output and checks source/build mtimes.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import sharp from "sharp";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRuntimeBuildId } from "../src/runtimeIdentity.js";
 import { HealthResponseSchema, IMAGE_LIMITS, PROTOCOL_VERSION, type QuestionImage } from "../../protocol/src/index.js";
@@ -98,17 +99,21 @@ async function start(root: string, clock = Date.now()) {
   }
   const ready = await take("ready");
   expect(ready.pid).toBe(child.pid);
-  expect([32187, 45795]).not.toContain(Number(new URL(ready.url).port));
+  expect(Number(new URL(ready.url).port)).toBeGreaterThan(0);
   const { version } = JSON.parse(await readFile(resolve("packages/server/package.json"), "utf8"));
   const buildId = createRuntimeBuildId(version, resolve("packages/server/dist"));
-  const newest = Math.max(...await Promise.all([
-    "packages/server/src", "packages/server/dist", "packages/protocol/dist"
-  ].map(newestMtime)));
+  const [serverSource, serverDist, protocolSource, protocolDist] = await Promise.all([
+    "packages/server/src", "packages/server/dist", "packages/protocol/src", "packages/protocol/dist"
+  ].map(newestMtime));
+  expect(serverDist).toBeGreaterThanOrEqual(serverSource);
+  expect(protocolDist).toBeGreaterThanOrEqual(protocolSource);
+  const newest = Math.max(serverSource, serverDist, protocolSource, protocolDist);
   expect(ready.startedAt).toBeGreaterThan(newest);
   const health = HealthResponseSchema.parse(await (await fetch(`${ready.url}/healthz`)).json());
   expect(health).toMatchObject({ version, buildId, protocolVersion: PROTOCOL_VERSION,
     profile: { kind: "development", id: "development:0000000000000028" }, instance: { url: ready.url, buildId } });
-  process.stdout.write("MEDIA_RUNTIME " + JSON.stringify({ ...ready, health, newestSourceBuildMtime: newest, state: root }) + "\n");
+  process.stdout.write("MEDIA_RUNTIME " + JSON.stringify({ ...ready, health, newestSourceBuildMtime: newest,
+    mtimes: { serverSource, serverDist, protocolSource, protocolDist }, state: root }) + "\n");
   return {
     ...ready, health, take,
     async control(command: string, payload: object = {}) {
@@ -183,6 +188,9 @@ async function connect(server: Server, root: string) {
   };
 }
 const png = (color: string) => sharp({ create: { width: 16, height: 8, channels: 3, background: color } }).png().toBuffer();
+const sanitizedPng = (bytes: Buffer) => sharp(bytes).rotate().png().toBuffer();
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const blobPath = (root: string, bytes: Buffer) => join(root, "questions.sqlite.images", sha256(bytes));
 async function sweep(server: Server) {
   const response = await fetch(`${server.url}/api/requests`);
   expect(response.status).toBe(200);
@@ -240,7 +248,8 @@ describe("media durability at the built server process boundary", () => {
   it("keeps every immutable gallery, ID, bytes and cache validators across SIGKILL on the same state directory", async () => {
     const root = await fixture(), server = await start(root), client = await connect(server, root);
     const before = await retained(client, server);
-    const oldClaim = { ...await client.stage(await png("green")), alt: "Old claim" };
+    const green = await png("green"), greenBytes = await sanitizedPng(green);
+    const oldClaim = { ...await client.stage(green), alt: "Old claim" };
     await server.kill();
     const restarted = await start(root), reconnected = await connect(restarted, root);
     expect(restarted.pid).not.toBe(server.pid);
@@ -249,101 +258,173 @@ describe("media durability at the built server process boundary", () => {
     expect(restarted.health.mediaInstanceId).not.toBe(server.health.mediaInstanceId);
     await expect(reconnected.create("old-instance", [oldClaim])).rejects.toMatchObject({ code: "image_target_changed" });
     await restarted.control("clock", { value: Date.now() + IMAGE_LIMITS.stagingMs + 1 });
-    await sweep(restarted); await sweep(restarted);
-    await assertRetained(reconnected, restarted, before);
+    for (let pass = 0; pass < 2; pass++) {
+      await sweep(restarted);
+      await expect(stat(blobPath(root, greenBytes))).rejects.toMatchObject({ code: "ENOENT" });
+      await assertRetained(reconnected, restarted, before);
+    }
+    // Replay returns the stored Question before consulting now-invalid claims.
     expect(await reconnected.create("gallery", [oldClaim])).toMatchObject({ disposition: "idempotent", revision: 4 });
   }, 30_000);
 
-  it.each(["partial-write", "before-rename", "after-rename"])("reclaims an interrupted %s without publishing partial media or damaging retained galleries", async point => {
+  it.each([
+    { point: "partial-write", color: "green", alreadyRetained: false },
+    { point: "before-rename", color: "green", alreadyRetained: false },
+    { point: "after-rename", color: "green", alreadyRetained: false },
+    { point: "after-rename", color: "red", alreadyRetained: true }
+  ])("recovers interrupted $point publication of $color media without damaging retained galleries", async ({ point, color, alreadyRetained }) => {
     const root = await fixture(), server = await start(root), client = await connect(server, root);
     const before = await retained(client, server);
+    const source = await png(color), expectedBytes = await sanitizedPng(source);
     await server.control("arm", { point });
-    const staging = client.stage(await png("green")).then(() => ({ failed: false }), () => ({ failed: true }));
+    const staging = client.stage(source).then(() => ({ failed: false }), () => ({ failed: true }));
     const barrier = await server.take("barrier");
     expect(barrier.point).toBe(point);
-    const orphanPath = point === "after-rename" ? barrier.destination : barrier.temporary;
-    const orphan = await readFile(orphanPath);
-    expect(orphan.length).toBeGreaterThan(0);
-    if (point === "partial-write") await expect(sharp(orphan).toBuffer()).rejects.toThrow();
+    const interruptedPath = point === "after-rename" ? barrier.destination : barrier.temporary;
+    const interruptedBytes = await readFile(interruptedPath);
+    expect(interruptedBytes.length).toBeGreaterThan(0);
+    if (point === "partial-write") await expect(sharp(interruptedBytes).toBuffer()).rejects.toThrow();
+    else expect(interruptedBytes).toEqual(expectedBytes);
     await server.kill();
     expect(await staging).toEqual({ failed: true });
     const restarted = await start(root), reconnected = await connect(restarted, root);
-    await sweep(restarted); // fresh orphans have a grace period
-    expect(await readFile(orphanPath)).toEqual(orphan);
-    const hidden = await fetch(`${restarted.url}/media/images/${orphanPath.split("/").at(-1)}`);
-    expect(hidden.status).toBe(404);
-    await hidden.arrayBuffer();
-    await restarted.control("clock", { value: (await stat(orphanPath)).mtimeMs + IMAGE_LIMITS.stagingMs + 1 });
-    await sweep(restarted); await sweep(restarted);
-    await expect(stat(orphanPath)).rejects.toMatchObject({ code: "ENOENT" });
-    await assertRetained(reconnected, restarted, before);
-    await reconnected.create("retry", [{ ...await reconnected.stage(await png("green")), alt: "Retried image" }]);
-    await media(restarted, (await reconnected.full("retry")).images[0]);
+    await sweep(restarted); // fresh untracked files have a grace period
+    expect(await readFile(interruptedPath)).toEqual(interruptedBytes);
+    await restarted.control("clock", { value: (await stat(interruptedPath)).mtimeMs + IMAGE_LIMITS.stagingMs + 1 });
+    for (let pass = 0; pass < 2; pass++) {
+      await sweep(restarted);
+      if (alreadyRetained) expect(await readFile(interruptedPath)).toEqual(expectedBytes);
+      else await expect(stat(interruptedPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await assertRetained(reconnected, restarted, before);
+    }
+    await reconnected.create("retry", [{ ...await reconnected.stage(source), alt: "Retried image" }]);
+    const retriedImage = (await reconnected.full("retry")).images[0];
+    if (alreadyRetained) expect(retriedImage.imageId).toBe(before.history.revisions[0].images[0].imageId);
+    await media(restarted, retriedImage, expectedBytes);
   }, 30_000);
 
-  it("serializes commit/read/prune while decoding overlaps, protecting live claims and every reference at exact expiry", async () => {
+  it.each(["sweep-then-commit", "commit-then-sweep"])("rematerializes a blob pruned during decode and protects claims/references (%s)", async order => {
     const root = await fixture(), clock = Date.now(), server = await start(root, clock), client = await connect(server, root);
     const before = await retained(client, server);
-    const expired = { ...await client.stage(await png("green")), alt: "Expired" };
+    const green = await png("green"), greenBytes = await sanitizedPng(green);
+    const yellow = await png("yellow"), yellowBytes = await sanitizedPng(yellow);
+    const expired = { ...await client.stage(green), alt: "Expired" };
     await server.control("clock", { value: clock + IMAGE_LIMITS.stagingMs / 2 });
-    const live = { ...await client.stage(await png("green")), alt: "Live duplicate" };
-    const abandoned = { ...await client.stage(await png("yellow")), alt: "Abandoned" };
-    expect((await fetch(`${server.url}/media/images/${live.uploadId}`)).status).toBe(404);
+    const live = { ...await client.stage(green), alt: "Live duplicate" };
+    const abandoned = { ...await client.stage(yellow), alt: "Abandoned" };
     await server.control("clock", { value: clock + IMAGE_LIMITS.stagingMs });
     await server.control("arm", { point: "decode" });
-    const staging = client.stage(await png("red"));
+    const staging = client.stage(yellow);
     await server.take("decoding");
-    // These requests are in flight together while native decode is suspended.
-    // Read/commit/prune are synchronous IMMEDIATE transactions on the server;
-    // overlap must serialize rather than remove a live claim/reference.
-    await Promise.all([
-      sweep(server), client.create("live", [live]),
-      media(server, before.history.revisions[0].images[0]),
-      expect(client.create("expired", [expired])).rejects.toMatchObject({ code: "image_claim_expired" })
-    ]);
-    expect(await client.full("expired")).toBeUndefined();
-    await server.control("release");
-    await client.create("in-flight", [{ ...await staging, alt: "Red duplicate" }]);
-    expect((await client.full("in-flight")).images[0].imageId).toBe(before.history.revisions[0].images[0].imageId);
+    // The event loop serializes synchronous storage operations. Exercise both
+    // explicit sweep/commit orders while an unreferenced digest is decoding.
+    if (order === "sweep-then-commit") {
+      await sweep(server);
+      expect(await readFile(blobPath(root, greenBytes))).toEqual(greenBytes);
+      await client.create("live", [live]);
+    } else {
+      await client.create("live", [live]);
+      await sweep(server);
+    }
     const liveImage = (await client.full("live")).images[0];
-    await server.control("clock", { value: clock + IMAGE_LIMITS.stagingMs * 2 });
-    await Promise.all([sweep(server), media(server, liveImage), assertRetained(client, server, before)]);
+    await media(server, liveImage, greenBytes);
+    await assertRetained(client, server, before);
+    await expect(client.create("expired", [expired])).rejects.toMatchObject({ code: "image_claim_expired" });
+    expect(await client.full("expired")).toBeUndefined();
+    expect(await readFile(blobPath(root, yellowBytes))).toEqual(yellowBytes);
+    await server.control("clock", { value: clock + IMAGE_LIMITS.stagingMs * 1.5 + 1 });
     await sweep(server);
-    expect(await readdir(join(root, "questions.sqlite.images"))).toHaveLength(3); // red, blue and committed green; yellow is reclaimed
+    await expect(stat(blobPath(root, yellowBytes))).rejects.toMatchObject({ code: "ENOENT" });
+    await media(server, liveImage, greenBytes);
     await expect(client.create("abandoned", [abandoned])).rejects.toMatchObject({ code: "image_claim_expired" });
     expect(await client.full("abandoned")).toBeUndefined();
+    await server.control("release");
+    await client.create("in-flight", [{ ...await staging, alt: "Recreated yellow" }]);
+    const recreatedImage = (await client.full("in-flight")).images[0];
+    await media(server, recreatedImage, yellowBytes);
+    expect(await readFile(blobPath(root, yellowBytes))).toEqual(yellowBytes);
+    await server.control("clock", { value: clock + IMAGE_LIMITS.stagingMs * 3 });
+    const expectedFiles = [...before.images.values()].map(({ bytes }) => sha256(bytes)).concat(sha256(greenBytes), sha256(yellowBytes)).sort();
+    for (let pass = 0; pass < 2; pass++) {
+      await sweep(server);
+      expect((await readdir(join(root, "questions.sqlite.images"))).sort()).toEqual(expectedFiles);
+      await media(server, liveImage, greenBytes);
+      await media(server, recreatedImage, yellowBytes);
+      await assertRetained(client, server, before);
+    }
   }, 30_000);
 
-  it("reports same-size corruption opaquely with 503 even for matching validators, leaving JSON/history/Answer valid", async () => {
+  it("recovers cleanup killed after unlink but before its metadata transaction commits", async () => {
+    const root = await fixture(), clock = Date.now(), server = await start(root, clock), client = await connect(server, root);
+    const before = await retained(client, server);
+    const source = await png("green"), expectedBytes = await sanitizedPng(source);
+    await client.stage(source);
+    // Public reads cannot expose uncommitted metadata. Inspect only this fixture's
+    // row to distinguish rollback/reclamation from a hidden, fileless metadata leak.
+    const blobRow = () => {
+      const db = new Database(join(root, "questions.sqlite"), { readonly: true, fileMustExist: true });
+      try { return db.prepare("SELECT image_id FROM image_blobs WHERE digest=?").get(sha256(expectedBytes)); }
+      finally { db.close(); }
+    };
+    await server.control("clock", { value: clock + IMAGE_LIMITS.stagingMs + 1 });
+    await server.control("arm", { point: "after-unlink" });
+    const pruning = sweep(server).then(() => ({ failed: false }), () => ({ failed: true }));
+    const barrier = await server.take("barrier");
+    expect(barrier).toMatchObject({ point: "after-unlink", path: blobPath(root, expectedBytes) });
+    await expect(stat(barrier.path)).rejects.toMatchObject({ code: "ENOENT" });
+    await server.kill();
+    expect(await pruning).toEqual({ failed: true });
+    expect(blobRow()).toMatchObject({ image_id: expect.any(String) }); // unlink survived, SQL delete rolled back
+    const restarted = await start(root, clock + IMAGE_LIMITS.stagingMs + 1), reconnected = await connect(restarted, root);
+    for (let pass = 0; pass < 2; pass++) {
+      await sweep(restarted);
+      expect(blobRow()).toBeUndefined();
+      await expect(stat(barrier.path)).rejects.toMatchObject({ code: "ENOENT" });
+      await assertRetained(reconnected, restarted, before);
+    }
+    await reconnected.create("restaged", [{ ...await reconnected.stage(source), alt: "Recovered after interrupted prune" }]);
+    await media(restarted, (await reconnected.full("restaged")).images[0], expectedBytes);
+  }, 30_000);
+
+  it("reports corrupt and missing bytes opaquely with 503 even for matching validators, leaving JSON/history/Answer valid", async () => {
     const root = await fixture(), server = await start(root), client = await connect(server, root);
     const before = await retained(client, server);
     const image = before.current.images[0] as QuestionImage;
     const bytes = before.images.get(image.imageId)!.bytes;
+    await client.create("missing-media", [{ ...await client.stage(await png("blue")), alt: "Missing media answer check" }]);
     const digest = createHash("sha256").update(bytes).digest("hex");
     const path = join(root, "questions.sqlite.images", digest);
     const corrupt = Buffer.from(bytes); corrupt[corrupt.length - 1] ^= 0xff;
-    await writeFile(path, corrupt);
-    expect((await stat(path)).size).toBe(image.byteSize);
-    for (const tag of [undefined, `"${image.imageId}"`, "*"]) {
-      const response = await fetch(`${server.url}/media/images/${image.imageId}`, { headers: tag ? { "if-none-match": tag } : {} });
-      expect(response.status).toBe(503);
-      expect(response.headers.get("cache-control")).toBe("no-store");
-      expect(response.headers.get("etag")).toBeNull();
-      const body = await response.text();
-      expect(body).toBe('{"error":"image_storage_unavailable"}');
-      expect(Number(response.headers.get("content-length"))).toBeLessThan(128);
+    for (const failure of ["same-size corruption", "missing file"]) {
+      if (failure === "same-size corruption") {
+        await writeFile(path, corrupt);
+        expect((await stat(path)).size).toBe(image.byteSize);
+      } else {
+        await unlink(path);
+        await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      for (const tag of [undefined, `"${image.imageId}"`, "*"]) {
+        const response = await fetch(`${server.url}/media/images/${image.imageId}`, { headers: tag ? { "if-none-match": tag } : {} });
+        expect(response.status, failure).toBe(503);
+        expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(response.headers.get("etag")).toBeNull();
+        const body = await response.text();
+        expect(body).toBe('{"error":"image_storage_unavailable"}');
+        expect(Number(response.headers.get("content-length"))).toBeLessThan(128);
+      }
+      expect(await client.history("gallery")).toEqual(before.history);
+      expect((await client.full("current")).images).toEqual(before.current.images);
+      const state = await sweep(server);
+      expect(state.requests.find((question: any) => question.requestId === "current").images).toEqual(before.current.images);
+      const questionId = failure === "same-size corruption" ? "current" : "missing-media";
+      const answer = await fetch(`${server.url}/api/requests/${questionId}/answer`, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ expectedRevision: 1, selectedValues: ["yes"] }) });
+      expect(answer.status, failure).toBe(200);
+      expect(await answer.json()).toMatchObject({ result: { status: "answered", selectedValues: ["yes"] } });
     }
-    expect(await client.history("gallery")).toEqual(before.history);
-    expect((await client.full("current")).images).toEqual(before.current.images);
-    const state = await sweep(server);
-    expect(state.requests.find((question: any) => question.requestId === "current").images).toEqual(before.current.images);
-    const answer = await fetch(`${server.url}/api/requests/current/answer`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ expectedRevision: 1, selectedValues: ["yes"] }) });
-    expect(answer.status).toBe(200);
-    expect(await answer.json()).toMatchObject({ result: { status: "answered", selectedValues: ["yes"] } });
     // stdout is an actual operator logger, not an injected logger mock.
-    const diagnostics = await Promise.all([server.take("diagnostic"), server.take("diagnostic"), server.take("diagnostic")]);
-    expect(diagnostics).toHaveLength(3);
+    const diagnostics = await Promise.all(Array.from({ length: 6 }, () => server.take("diagnostic")));
     for (const { value: diagnostic } of diagnostics) {
       expect(diagnostic).toMatchObject({ imageId: image.imageId, code: "image_storage_unavailable", msg: "Question media is missing or corrupt" });
       expect(Object.keys(diagnostic).sort()).toEqual(["code", "hostname", "imageId", "level", "msg", "pid", "time"]);

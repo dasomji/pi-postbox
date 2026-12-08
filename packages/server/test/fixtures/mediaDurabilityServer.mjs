@@ -1,25 +1,34 @@
 // Test-only faults/barriers around the real built server. No production fault API.
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 
 const [root, initialClock] = process.argv.slice(2);
+const parentPid = process.ppid;
+process.on('disconnect', () => process.exit(1));
 const mediaDirectory = join(root, 'questions.sqlite.images');
 let clock = Number(initialClock);
 let armed;
 let releaseDecode;
 const descriptors = new Map();
 const original = {
-  openSync: fs.openSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync
+  openSync: fs.openSync, writeFileSync: fs.writeFileSync, renameSync: fs.renameSync, unlinkSync: fs.unlinkSync
 };
 function barrier(point, paths) {
   if (armed !== point) return;
   armed = undefined;
   // Synchronous output reaches the parent even while this thread is blocked.
   fs.writeSync(1, 'MEDIA_BARRIER ' + JSON.stringify({ point, ...paths }) + '\n');
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+  // The event loop is blocked here, so disconnect alone cannot reap this child.
+  // This wait is a kill barrier, not timing-based test synchronization.
+  const deadline = Date.now() + 30_000;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  while (process.ppid === parentPid && process.connected && Date.now() < deadline) {
+    Atomics.wait(wait, 0, 0, 1000);
+  }
+  process.exit(1);
 }
 fs.openSync = function(path, ...args) {
   const fd = original.openSync(path, ...args);
@@ -42,6 +51,13 @@ fs.renameSync = function(from, to) {
     return result;
   }
   return original.renameSync(from, to);
+};
+fs.unlinkSync = function(path) {
+  const result = original.unlinkSync(path);
+  if (dirname(String(path)) === mediaDirectory && /^[0-9a-f]{64}$/.test(basename(String(path)))) {
+    barrier('after-unlink', { path: String(path) });
+  }
+  return result;
 };
 syncBuiltinESMExports();
 const metadata = sharp.prototype.metadata;
