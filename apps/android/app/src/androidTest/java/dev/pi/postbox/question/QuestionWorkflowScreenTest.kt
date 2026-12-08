@@ -4,6 +4,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.LiveRegionMode
+import dev.pi.postbox.questionchat.QuestionChatSuggestedOptionReview
+import dev.pi.postbox.questionchat.SuggestedOptionReviewPhase
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
@@ -541,6 +549,107 @@ class QuestionWorkflowScreenTest {
         }
     }
 
+    @Test
+    fun suggestedOptionFocusIsConsumedOnceWithBoundedAccessibleHighlightAndNoSelection() {
+        composeRule.mainClock.autoAdvance = false
+        val question = QuestionDetailUiState(
+            requestId = "ask-review", sessionId = "s", mode = QuestionMode.SINGLE,
+            prompt = "Choose a path", ambiguity = null, forkReference = null,
+            options = listOf(
+                QuestionOptionUiState("keep", "Keep", null),
+                QuestionOptionUiState("proposal", "Stage first", "Full suggested description",
+                    impact = "Human review required", provenance = QuestionOptionProvenance.CHAT)
+            ), selectedValues = listOf("keep"), note = "complete human note",
+            canSubmit = true, availableActions = listOf(QuestionAction.SUBMIT, QuestionAction.CANCEL)
+        )
+        val key = QuestionChatBindingKey("https://postbox.example/", question.requestId)
+        val review = QuestionChatSuggestedOptionReview(key, "proposal", 1, 10_000, SuggestedOptionReviewPhase.READY)
+        val screen = mutableStateOf(questionScreenState(question).copy(
+            questionChat = questionChatWorkflowState(key).copy(suggestedOptionReview = review)
+        ))
+        var consumed = 0
+        var toggles = 0
+        setQuestionScreen(stateProvider = { screen.value }, onToggleOption = { toggles++ },
+            onConsumeSuggestionReview = { handled ->
+                assertEquals(review, handled)
+                consumed++
+                screen.value = screen.value.copy(questionChat = screen.value.questionChat!!.copy(suggestedOptionReview = null))
+                true
+            })
+        composeRule.mainClock.advanceTimeBy(500)
+        composeRule.waitForIdle()
+        composeRule.onNode(hasText("Stage first") and hasClickAction())
+            .assertIsDisplayed().assertIsFocused().assertIsNotSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Ready to review. No answer submitted."))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        composeRule.onNode(hasText("Full suggested description") and hasClickAction()).assertIsDisplayed()
+        composeRule.onNode(hasText("Impact: Human review required") and hasClickAction()).assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(1, consumed)
+            assertEquals(0, toggles)
+            assertEquals(listOf("keep"), screen.value.visibleQuestion!!.selectedValues)
+            assertEquals("complete human note", screen.value.visibleQuestion!!.note)
+        }
+        composeRule.mainClock.advanceTimeBy(2_100)
+        composeRule.onNodeWithText("Ready to review", substring = false).assertDoesNotExist()
+        // Recreate the Question subtree as tab switching/rotation does after consumption.
+        composeRule.runOnIdle { screen.value = screen.value.copy(questionChat = screen.value.questionChat!!.copy(selectedTab = QuestionChatWorkspaceTab.CHAT)) }
+        composeRule.mainClock.advanceTimeBy(100)
+        composeRule.runOnIdle { screen.value = screen.value.copy(questionChat = screen.value.questionChat!!.copy(selectedTab = QuestionChatWorkspaceTab.QUESTION)) }
+        composeRule.mainClock.advanceTimeBy(100)
+        composeRule.runOnIdle { assertEquals(1, consumed) }
+        composeRule.onNodeWithText("Ready to review", substring = false).assertDoesNotExist()
+    }
+
+    @Test
+    fun missingSuggestionShowsLiveSyncThenAccessibleExplicitRefreshAndRetry() {
+        val question = QuestionDetailUiState(
+            requestId = "ask-review", sessionId = "s", mode = QuestionMode.SINGLE,
+            prompt = "Choose a path", ambiguity = null, forkReference = null,
+            options = listOf(QuestionOptionUiState("keep", "Keep", null)),
+            selectedValues = listOf("keep"), note = "keep my note", canSubmit = true,
+            availableActions = listOf(QuestionAction.SUBMIT, QuestionAction.CANCEL)
+        )
+        val key = QuestionChatBindingKey("https://postbox.example/", question.requestId)
+        val review = QuestionChatSuggestedOptionReview(key, "missing", 1, 10_000)
+        val screen = mutableStateOf(questionScreenState(question).copy(
+            questionChat = questionChatWorkflowState(key).copy(suggestedOptionReview = review)
+        ))
+        var retry: QuestionChatSuggestedOptionReview? = null
+        setQuestionScreen(stateProvider = { screen.value }, onRetrySuggestionReview = { retry = it })
+        composeRule.onNodeWithText("Syncing suggested option", substring = true)
+            .assertIsDisplayed().assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        val expired = review.copy(phase = SuggestedOptionReviewPhase.TIMED_OUT)
+        composeRule.runOnIdle { screen.value = screen.value.copy(questionChat = screen.value.questionChat!!.copy(suggestedOptionReview = expired)) }
+        composeRule.onNodeWithContentDescription("Refresh Question and retry suggested option review")
+            .assertIsDisplayed().performClick()
+        composeRule.runOnIdle {
+            assertEquals(expired, retry)
+            assertEquals(listOf("keep"), screen.value.visibleQuestion!!.selectedValues)
+            assertEquals("keep my note", screen.value.visibleQuestion!!.note)
+        }
+        composeRule.onNodeWithText("Ready to review", substring = false).assertDoesNotExist()
+    }
+
+    @Test
+    fun revokedReviewClaimCannotMoveFocusOrHighlightAStaleOption() {
+        val question = QuestionDetailUiState(
+            requestId = "ask-review", sessionId = "s", mode = QuestionMode.SINGLE,
+            prompt = "Choose a path", ambiguity = null, forkReference = null,
+            options = listOf(QuestionOptionUiState("proposal", "Stage first", null)),
+            canSubmit = false, availableActions = listOf(QuestionAction.SUBMIT, QuestionAction.CANCEL)
+        )
+        val key = QuestionChatBindingKey("https://postbox.example/", question.requestId)
+        val review = QuestionChatSuggestedOptionReview(key, "proposal", 1, 10_000, SuggestedOptionReviewPhase.READY)
+        var claims = 0
+        setQuestionScreen(stateProvider = { questionScreenState(question).copy(
+            questionChat = questionChatWorkflowState(key).copy(suggestedOptionReview = review)
+        ) }, onConsumeSuggestionReview = { claims++; false })
+        composeRule.onNode(hasText("Stage first") and hasClickAction()).assertIsNotFocused().assertIsNotSelected()
+        composeRule.onNodeWithText("Ready to review", substring = false).assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals(1, claims) }
+    }
+
     private fun setQuestionScreen(
         modifier: Modifier = Modifier,
         stateProvider: () -> QuestionWorkflowState,
@@ -555,7 +664,9 @@ class QuestionWorkflowScreenTest {
         onSendQuestionChatDraft: () -> Unit = {},
         onSendQuestionChatStarter: (dev.pi.postbox.questionchat.QuestionChatStarter) -> Unit = {},
         onStopQuestionChat: () -> Unit = {},
-        onReviewQuestionChatSuggestion: (String) -> Unit = {}
+        onReviewQuestionChatSuggestion: (String) -> Unit = {},
+        onConsumeSuggestionReview: (QuestionChatSuggestedOptionReview) -> Boolean = { true },
+        onRetrySuggestionReview: (QuestionChatSuggestedOptionReview) -> Unit = {}
     ) {
         composeRule.setContent {
             PostboxTheme {
@@ -582,7 +693,9 @@ class QuestionWorkflowScreenTest {
                     onSendQuestionChatStarter = onSendQuestionChatStarter,
                     onStopQuestionChat = onStopQuestionChat,
                     onReviewQuestionChatSuggestion = onReviewQuestionChatSuggestion,
-                    onHandleBack = { false }
+                    onHandleBack = { false },
+                    onConsumeSuggestionReview = onConsumeSuggestionReview,
+                    onRetrySuggestionReview = onRetrySuggestionReview
                 )
             }
         }

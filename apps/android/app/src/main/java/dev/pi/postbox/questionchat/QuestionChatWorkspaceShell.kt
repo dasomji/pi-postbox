@@ -5,9 +5,16 @@ enum class QuestionChatWorkspaceTab {
     CHAT
 }
 
+const val SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS = 10_000L
+
+enum class SuggestedOptionReviewPhase { WAITING, READY, TIMED_OUT }
+
 data class QuestionChatSuggestedOptionReview(
+    val key: QuestionChatBindingKey,
     val optionValue: String,
-    val token: Long
+    val token: Long,
+    val expiresAtElapsedMillis: Long,
+    val phase: SuggestedOptionReviewPhase = SuggestedOptionReviewPhase.WAITING
 )
 
 data class QuestionChatWorkspaceShellState(
@@ -20,6 +27,8 @@ data class QuestionChatWorkspaceShellState(
 )
 
 class QuestionChatWorkspaceShell {
+    // Never reuse a token, including when a key is released and later rebound.
+    private var nextReviewToken = 0L
     var state: QuestionChatWorkspaceShellState = QuestionChatWorkspaceShellState()
         private set
 
@@ -54,16 +63,51 @@ class QuestionChatWorkspaceShell {
         state = state.copy(selectedTab = tab)
     }
 
-    fun reviewSuggestedOption(optionValue: String) {
-        if (!state.tabsVisible) return
+    fun reviewSuggestedOption(optionValue: String, nowMillis: Long = 0L, retry: Boolean = false) {
+        val key = state.key ?: return
+        val current = state.suggestedOptionReview
+        // Repeated taps do not extend the deadline or queue multiple focus effects.
+        if (!retry && current?.optionValue == optionValue) {
+            state = state.copy(selectedTab = QuestionChatWorkspaceTab.QUESTION)
+            return
+        }
         state = state.copy(
             selectedTab = QuestionChatWorkspaceTab.QUESTION,
-            questionFocusToken = state.questionFocusToken + 1,
             suggestedOptionReview = QuestionChatSuggestedOptionReview(
+                key = key,
                 optionValue = optionValue,
-                token = (state.suggestedOptionReview?.token ?: 0L) + 1L
+                token = ++nextReviewToken,
+                expiresAtElapsedMillis = nowMillis + SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS
             )
         )
+    }
+
+    fun reconcileSuggestedOption(optionValues: List<String>, nowMillis: Long) {
+        val review = state.suggestedOptionReview ?: return
+        if (review.phase != SuggestedOptionReviewPhase.WAITING) {
+            // A removed ready option must never receive focus from a stale composition.
+            if (review.phase == SuggestedOptionReviewPhase.READY && review.optionValue !in optionValues) {
+                state = state.copy(suggestedOptionReview = null)
+            }
+            return
+        }
+        val phase = when {
+            nowMillis >= review.expiresAtElapsedMillis -> SuggestedOptionReviewPhase.TIMED_OUT
+            review.optionValue in optionValues -> SuggestedOptionReviewPhase.READY
+            else -> return
+        }
+        state = state.copy(suggestedOptionReview = review.copy(phase = phase))
+    }
+
+    fun cancelSuggestedOptionReview() {
+        state = state.copy(suggestedOptionReview = null)
+    }
+
+    fun consumeSuggestedOption(review: QuestionChatSuggestedOptionReview): Boolean {
+        if (review.phase != SuggestedOptionReviewPhase.READY || state.key != review.key ||
+            state.suggestedOptionReview != review) return false
+        state = state.copy(suggestedOptionReview = null)
+        return true
     }
 
     fun handleBack(): Boolean {

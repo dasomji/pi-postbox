@@ -361,6 +361,7 @@ private fun ConnectedQuestionWorkflow(
         return
     }
     val workflowViewModel = inbox.selectedWorkflow ?: return
+    val questionChatKey = workflowViewModel.state.questionChat?.key
     QuestionWorkflowScreen(
         state = inbox.state,
         onShowQueue = inbox::showQueue,
@@ -384,7 +385,9 @@ private fun ConnectedQuestionWorkflow(
         onSendQuestionChatDraft = workflowViewModel::sendQuestionChatDraft,
         onSendQuestionChatStarter = workflowViewModel::sendQuestionChatStarter,
         onStopQuestionChat = workflowViewModel::stopQuestionChat,
-        onReviewQuestionChatSuggestion = workflowViewModel::reviewQuestionChatSuggestion,
+        onReviewQuestionChatSuggestion = { workflowViewModel.reviewQuestionChatSuggestion(it, questionChatKey) },
+        onConsumeSuggestionReview = workflowViewModel::consumeQuestionChatSuggestionReview,
+        onRetrySuggestionReview = workflowViewModel::retryQuestionChatSuggestionReview,
         onHandleBack = workflowViewModel::handleBack,
         serverIdentityText = connectedInbox.serverIdentityText
     )

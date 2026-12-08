@@ -84,6 +84,22 @@ re-enables decisions. Another server can continue receiving answers during the o
 Question Chat and image requests always use the selected Question's source server.
 Chat transcripts and composers remain in memory only. Native History is still pending.
 
+## Reviewing an option suggested in Question Chat
+
+**View in Question** returns to the answer form without changing your selected
+values or Note. Android waits up to 10 seconds for the suggested option's exact
+value in Question state. It never creates an option from Chat output. If the
+option is delayed, the form shows syncing status; after the deadline, use
+**Refresh and retry** to fetch Question state and try again. A late update does
+not move focus until you retry.
+
+When the option is available, Android scrolls to it, focuses it once and highlights
+it for two seconds with “Ready to review. No answer submitted.” You still choose
+an option and submit through the ordinary Question form. The full description,
+impact and **Suggested in Chat** badge come from Question state. Switching
+Questions or servers, resolving the Question or ending the app process discards the
+review target. Your human answer draft follows its normal secure storage rules.
+
 ## Emulator localhost fallback
 
 Android emulators cannot reach the host machine at `localhost`. If the Postbox server is running on the development machine and you are testing in an emulator, use `10.0.2.2` as the host, for example:

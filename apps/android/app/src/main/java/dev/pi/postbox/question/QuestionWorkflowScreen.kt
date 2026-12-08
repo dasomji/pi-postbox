@@ -61,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,8 +76,12 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -94,6 +99,8 @@ import androidx.compose.ui.unit.sp
 import dev.pi.postbox.R
 import dev.pi.postbox.protocol.OTHER_OPTION_VALUE
 import dev.pi.postbox.protocol.ProtocolSupportLabel
+import dev.pi.postbox.questionchat.QuestionChatSuggestedOptionReview
+import dev.pi.postbox.questionchat.SuggestedOptionReviewPhase
 import dev.pi.postbox.questionchat.QuestionChatStarter
 import dev.pi.postbox.questionchat.QuestionChatWorkspaceTab
 import dev.pi.postbox.ui.theme.CrossIcon
@@ -142,7 +149,9 @@ fun QuestionWorkflowScreen(
     modifier: Modifier = Modifier,
     serverIdentityText: String? = null,
     onOpenSettings: () -> Unit = {},
-    onDiscardQuestionChatRetry: () -> Unit = {}
+    onDiscardQuestionChatRetry: () -> Unit = {},
+    onConsumeSuggestionReview: (QuestionChatSuggestedOptionReview) -> Boolean = { false },
+    onRetrySuggestionReview: (QuestionChatSuggestedOptionReview) -> Unit = {}
 ) {
     // Set when the answer is stamped (submitted); cleared again if the submit errors.
     var stampedRequestId by remember { mutableStateOf<String?>(null) }
@@ -369,6 +378,8 @@ fun QuestionWorkflowScreen(
                                                 question = visibleQuestion,
                                                 askedAgo = listItem?.createdAt?.let(::formatTimeAgo),
                                                 questionChat = questionChat,
+                                                onConsumeSuggestionReview = onConsumeSuggestionReview,
+                                                onRetrySuggestionReview = onRetrySuggestionReview,
                                                 onToggleOption = onToggleOption,
                                                 onNoteChanged = onNoteChanged,
                                                 onRetryDraftSave = onRetryDraftSave,
@@ -1225,6 +1236,8 @@ private fun QuestionDetailCard(
     question: QuestionDetailUiState,
     askedAgo: String?,
     questionChat: QuestionChatWorkflowUiState?,
+    onConsumeSuggestionReview: (QuestionChatSuggestedOptionReview) -> Boolean,
+    onRetrySuggestionReview: (QuestionChatSuggestedOptionReview) -> Unit,
     onToggleOption: (String) -> Unit,
     onNoteChanged: (String) -> Unit,
     onRetryDraftSave: () -> Unit,
@@ -1232,7 +1245,7 @@ private fun QuestionDetailCard(
     onCancelQuestion: (note: String?) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showNote by remember(question.requestId) { mutableStateOf(question.note.isNotBlank()) }
+    var showNote by remember(baseUrl, question.requestId) { mutableStateOf(question.note.isNotBlank()) }
     val actionsEnabled = question.terminalState == null && !question.isSubmitting
     val noteIntoView = remember { BringIntoViewRequester() }
     var noteFocused by remember { mutableStateOf(false) }
@@ -1291,22 +1304,44 @@ private fun QuestionDetailCard(
 
         QuestionGallery(baseUrl, question.images)
 
-        val highlightedOptionValue = questionChat?.suggestedOptionReview?.optionValue
-        val reviewHighlightToken = questionChat?.suggestedOptionReview?.token ?: 0L
+        val review = questionChat?.suggestedOptionReview
+        if (review != null && review.phase != SuggestedOptionReviewPhase.READY) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = if (review.phase == SuggestedOptionReviewPhase.WAITING)
+                        "Syncing suggested option with Question… Your answer draft is unchanged."
+                    else "The suggested option has not appeared in Question. Refresh and retry to check again. Your answer draft is unchanged.",
+                    color = PostalColors.muted,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                )
+                if (review.phase == SuggestedOptionReviewPhase.TIMED_OUT) {
+                    OutlinedButton(
+                        onClick = { onRetrySuggestionReview(review) },
+                        modifier = Modifier.heightIn(min = 48.dp).semantics {
+                            contentDescription = "Refresh Question and retry suggested option review"
+                        }
+                    ) { Text("Refresh and retry") }
+                }
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             question.options.forEach { option ->
-                BallotOptionRow(
-                    option = option,
-                    mode = question.mode,
-                    selected = question.selectedValues.contains(option.value),
-                    enabled = actionsEnabled,
-                    highlighted = highlightedOptionValue == option.value,
-                    reviewToken = reviewHighlightToken,
-                    onToggle = {
-                        onToggleOption(option.value)
-                        if (option.value == OTHER_OPTION_VALUE) showNote = true
-                    }
-                )
+                key(baseUrl, question.requestId, option.value) {
+                    BallotOptionRow(
+                        option = option,
+                        mode = question.mode,
+                        selected = question.selectedValues.contains(option.value),
+                        enabled = actionsEnabled,
+                        review = review?.takeIf {
+                            it.phase == SuggestedOptionReviewPhase.READY && it.optionValue == option.value
+                        },
+                        onConsumeReview = onConsumeSuggestionReview,
+                        onToggle = {
+                            onToggleOption(option.value)
+                            if (option.value == OTHER_OPTION_VALUE) showNote = true
+                        }
+                    )
+                }
             }
 
             if (question.options.none { it.value == OTHER_OPTION_VALUE }) {
@@ -1493,16 +1528,30 @@ private fun BallotOptionRow(
     enabled: Boolean,
     onToggle: () -> Unit,
     dashed: Boolean = false,
-    highlighted: Boolean = false,
-    reviewToken: Long = 0L
+    review: QuestionChatSuggestedOptionReview? = null,
+    onConsumeReview: (QuestionChatSuggestedOptionReview) -> Boolean = { false }
 ) {
     val shape = RoundedCornerShape(8.dp)
     val focusRequester = remember { FocusRequester() }
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    LaunchedEffect(highlighted, reviewToken) {
-        if (highlighted && reviewToken > 0L) {
+    var highlightToken by remember { mutableStateOf<Long?>(null) }
+    val highlighted = enabled && highlightToken != null
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(review, enabled, windowFocused) {
+        if (review != null && enabled && windowFocused) {
             bringIntoViewRequester.bringIntoView()
-            focusRequester.requestFocus()
+            // Claim against the live owner after scrolling: replacement/terminal state
+            // can win while bringIntoView suspends. No suspension between claim and focus.
+            if (onConsumeReview(review)) {
+                focusRequester.requestFocus()
+                highlightToken = review.token
+            }
+        }
+    }
+    LaunchedEffect(highlightToken) {
+        if (highlightToken != null) {
+            delay(2_000L)
+            highlightToken = null
         }
     }
     val selectionModifier = when (mode) {
@@ -1550,8 +1599,14 @@ private fun BallotOptionRow(
             )
             .bringIntoViewRequester(bringIntoViewRequester)
             .focusRequester(focusRequester)
-            .focusable()
+            .focusable(enabled)
             .then(selectionModifier)
+            .semantics {
+                if (highlighted) {
+                    stateDescription = "Ready to review. No answer submitted."
+                    liveRegion = LiveRegionMode.Polite
+                }
+            }
             .padding(16.dp)
             .height(IntrinsicSize.Min),
         verticalAlignment = Alignment.Top

@@ -31,6 +31,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import dev.pi.postbox.questionchat.SuggestedOptionReviewPhase
+import dev.pi.postbox.questionchat.SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS
+import dev.pi.postbox.protocol.AskOption
+import dev.pi.postbox.protocol.AskOptionProvenance
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -306,6 +312,191 @@ class QuestionWorkflowQuestionChatTest {
         assertEquals(null, owner.state.value.pendingCommand)
     }
 
+    @Test
+    fun delayedExactValuePreservesCompleteDraftAndIsConsumedOnceWithoutChatWrites() = runTest {
+        val saves = mutableListOf<QuestionAnswerDraft>()
+        val store = object : QuestionDraftStore by NoopQuestionDraftStore {
+            override suspend fun save(key: QuestionDraftKey, draft: QuestionAnswerDraft): QuestionDraftStoreResult<Unit> {
+                saves += draft
+                return QuestionDraftStoreResult.Success(Unit)
+            }
+        }
+        val (workflow, client, stream) = reviewFixture(store = store)
+        workflow.toggleOption("loopback")
+        val note = "  human draft\n" + "n".repeat(MAX_QUESTION_DRAFT_NOTE_CHARS - 14)
+        workflow.updateNote(note)
+        val before = workflow.state.visibleQuestion!!
+        val savesBeforeReview = saves.toList()
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.CHAT)
+        workflow.reviewQuestionChatSuggestion("proposal")
+        assertEquals(QuestionChatWorkspaceTab.QUESTION, workflow.state.questionChat?.selectedTab)
+        assertEquals(SuggestedOptionReviewPhase.WAITING, workflow.reviewPhase())
+        assertEquals(before, workflow.state.visibleQuestion)
+        assertEquals(0, client.stateFetches)
+        advanceTimeBy(9_000)
+        workflow.reviewQuestionChatSuggestion("proposal")
+        val originalToken = workflow.state.questionChat!!.suggestedOptionReview!!.token
+        // Same label is not sufficient. Only an exact value converges.
+        stream.emit(PostboxStateStreamStatus.Connected(questionWorkflowState(requests = listOf(
+            singlePendingQuestion().copy(options = singlePendingQuestion().options + AskOption("PROPOSAL", "proposal"))
+        ))))
+        runCurrent()
+        assertEquals(SuggestedOptionReviewPhase.WAITING, workflow.reviewPhase())
+        stream.emit(PostboxStateStreamStatus.Connected(stateWithProposal()))
+        runCurrent()
+        val ready = workflow.state.questionChat!!.suggestedOptionReview!!
+        assertEquals(SuggestedOptionReviewPhase.READY, ready.phase)
+        assertEquals(originalToken, ready.token)
+        assertEquals(listOf("loopback"), workflow.state.visibleQuestion!!.selectedValues)
+        assertEquals(note, workflow.state.visibleQuestion!!.note)
+        assertEquals(QuestionOptionProvenance.CHAT, workflow.state.visibleQuestion!!.options.last().provenance)
+        workflow.consumeQuestionChatSuggestionReview(ready)
+        workflow.consumeQuestionChatSuggestionReview(ready)
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.CHAT)
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.QUESTION)
+        stream.emit(PostboxStateStreamStatus.Connected(stateWithProposal()))
+        runCurrent()
+        assertEquals(null, workflow.state.questionChat?.suggestedOptionReview)
+        assertEquals(0, client.answers)
+        assertEquals(0, client.cancels)
+        assertEquals(savesBeforeReview, saves)
+        assertEquals(QuestionAnswerDraft(listOf("loopback"), note), saves.last())
+    }
+
+    @Test
+    fun missingOptionTimesOutDespiteDuplicateAndRetryRefreshesAuthoritatively() = runTest {
+        val (workflow, client, stream) = reviewFixture()
+        workflow.toggleOption("tailnet")
+        workflow.updateNote(" keep all whitespace\n ")
+        workflow.reviewQuestionChatSuggestion("proposal")
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS - 1)
+        workflow.reviewQuestionChatSuggestion("proposal")
+        assertEquals(SuggestedOptionReviewPhase.WAITING, workflow.reviewPhase())
+        advanceTimeBy(1)
+        runCurrent()
+        val timeout = workflow.state.questionChat!!.suggestedOptionReview!!
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, timeout.phase)
+        // A late stream append does not unexpectedly steal focus after the wait expired.
+        client.currentState = stateWithProposal()
+        stream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        runCurrent()
+        assertEquals(timeout, workflow.state.questionChat!!.suggestedOptionReview)
+        workflow.retryQuestionChatSuggestionReview(timeout)
+        runCurrent()
+        assertEquals(1, client.stateFetches)
+        assertEquals(SuggestedOptionReviewPhase.READY, workflow.reviewPhase())
+        assertEquals(listOf("tailnet"), workflow.state.visibleQuestion!!.selectedValues)
+        assertEquals(" keep all whitespace\n ", workflow.state.visibleQuestion!!.note)
+        assertEquals(0, client.answers)
+    }
+
+    @Test
+    fun retryCanFailToConvergeAgainAndSleepDoesNotExtendTheDeadline() = runTest {
+        var elapsed = 0L
+        val (workflow, client, _) = reviewFixture(clock = { elapsed })
+        workflow.reviewQuestionChatSuggestion("missing")
+        elapsed = 60_000 // elapsedRealtime advances through deep sleep independently of coroutine time.
+        workflow.setQuestionChatForeground(true)
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, workflow.reviewPhase())
+        workflow.retryQuestionChatSuggestionReview(workflow.state.questionChat!!.suggestedOptionReview!!)
+        runCurrent()
+        assertEquals(1, client.stateFetches)
+        assertEquals(SuggestedOptionReviewPhase.WAITING, workflow.reviewPhase())
+        elapsed += SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
+        runCurrent()
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, workflow.reviewPhase())
+        assertFalse(workflow.state.visibleQuestion!!.options.any { it.value == "missing" })
+    }
+
+    @Test
+    fun replacementAndTerminalWinAgainstStaleReviewRetryAndConsumption() = runTest {
+        val (workflow, _, stream) = reviewFixture()
+        workflow.reviewQuestionChatSuggestion("missing")
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
+        runCurrent()
+        val old = workflow.state.questionChat!!.suggestedOptionReview!!
+        workflow.selectQuestion("ask-multi")
+        workflow.reviewQuestionChatSuggestion("another")
+        val replacement = workflow.state.questionChat!!.suggestedOptionReview
+        workflow.retryQuestionChatSuggestionReview(old)
+        workflow.consumeQuestionChatSuggestionReview(old)
+        workflow.reviewQuestionChatSuggestion("missing", old.key)
+        assertEquals(replacement, workflow.state.questionChat!!.suggestedOptionReview)
+        // Disappearance is terminal, even if a Chat action or timeout arrives afterwards.
+        stream.emit(PostboxStateStreamStatus.Connected(questionWorkflowState(requests = emptyList())))
+        runCurrent()
+        workflow.reviewQuestionChatSuggestion("missing", old.key)
+        workflow.retryQuestionChatSuggestionReview(old)
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
+        runCurrent()
+        assertEquals(null, workflow.state.questionChat)
+        assertEquals(null, workflow.state.visibleQuestion)
+    }
+
+    @Test
+    fun readyTargetIsCancelledOnTerminalAndDispose() = runTest {
+        val (workflow, _, stream) = reviewFixture()
+        workflow.reviewQuestionChatSuggestion("tailnet")
+        val ready = workflow.state.questionChat!!.suggestedOptionReview!!
+        assertEquals(SuggestedOptionReviewPhase.READY, ready.phase)
+        stream.emit(PostboxStateStreamStatus.Connected(questionWorkflowState(requests = emptyList())))
+        runCurrent()
+        workflow.consumeQuestionChatSuggestionReview(ready)
+        assertEquals(null, workflow.state.questionChat)
+        val (other, _, _) = reviewFixture()
+        other.reviewQuestionChatSuggestion("missing")
+        other.dispose()
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
+        runCurrent()
+        assertEquals(null, other.state.questionChat)
+    }
+
+    @Test
+    fun leavingQuestionForAnotherServerReleasesReviewWithoutDestroyingTheOwner() = runTest {
+        val (workflow, client, _) = reviewFixture()
+        workflow.reviewQuestionChatSuggestion("missing")
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
+        runCurrent()
+        val expired = workflow.state.questionChat!!.suggestedOptionReview!!
+        workflow.setQuestionChatForeground(false)
+        workflow.setQuestionChatForeground(true)
+        workflow.retryQuestionChatSuggestionReview(expired)
+        runCurrent()
+        assertEquals(0, client.stateFetches)
+        assertEquals(null, workflow.state.questionChat!!.suggestedOptionReview)
+        assertEquals(expired.key, workflow.state.questionChat!!.key)
+        workflow.reviewQuestionChatSuggestion("tailnet")
+        val ready = workflow.state.questionChat!!.suggestedOptionReview!!
+        workflow.setQuestionChatForeground(false)
+        assertFalse(workflow.consumeQuestionChatSuggestionReview(ready))
+    }
+
+    private fun QuestionWorkflowViewModel.reviewPhase() = state.questionChat?.suggestedOptionReview?.phase
+
+    private fun stateWithProposal() = questionWorkflowState(requests = listOf(singlePendingQuestion().copy(
+        options = singlePendingQuestion().options + AskOption("proposal", "Stage first", "Full rich description",
+            impact = "Human review required", provenance = AskOptionProvenance.CHAT)
+    )))
+
+    private suspend fun kotlinx.coroutines.test.TestScope.reviewFixture(
+        clock: () -> Long = { testScheduler.currentTime },
+        store: QuestionDraftStore = NoopQuestionDraftStore
+    ): Triple<QuestionWorkflowViewModel, RecordingWorkflowQuestionChatClient, FakeWorkflowStateStream> {
+        val owner = QuestionChatOwner(
+            FakeWorkflowQuestionChatHttpClient(QuestionChatProbeResult.NotStarted),
+            FakeWorkflowQuestionChatEventTransport(), backgroundScope, monotonicMillis = clock
+        )
+        val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
+        val stream = FakeWorkflowStateStream()
+        val workflow = QuestionWorkflowViewModel(VERIFIED_BASE_URL, client, stream, backgroundScope,
+            reviewMonotonicMillis = clock, questionChatOwner = owner, draftStore = store)
+        workflow.start()
+        stream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        runCurrent()
+        return Triple(workflow, client, stream)
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.startedViewModel(
         client: RecordingWorkflowQuestionChatClient,
         stateStream: FakeWorkflowStateStream,
@@ -316,7 +507,8 @@ class QuestionWorkflowQuestionChatTest {
             protocolClient = client,
             stateStream = stateStream,
             coroutineScope = backgroundScope,
-            questionChatOwner = questionChatOwner
+            questionChatOwner = questionChatOwner,
+            reviewMonotonicMillis = { testScheduler.currentTime }
         )
         viewModel.start()
         stateStream.emit(dev.pi.postbox.protocol.PostboxStateStreamStatus.Connected(client.currentState))
@@ -362,17 +554,22 @@ private class FakeWorkflowQuestionChatEventTransport : QuestionChatEventTranspor
 private class RecordingWorkflowQuestionChatClient(
     var currentState: StateSnapshot
 ) : dev.pi.postbox.protocol.PostboxProtocolClient {
+    var stateFetches = 0
+    var answers = 0
+    var cancels = 0
     var afterAnswer: (() -> Unit)? = null
     var afterCancel: (() -> Unit)? = null
 
     override suspend fun fetchHealth(): HealthResponse = healthResponse()
-    override suspend fun fetchState(): StateSnapshot = currentState
+    override suspend fun fetchState(): StateSnapshot { stateFetches++; return currentState }
 
     override suspend fun answerRequest(requestId: String, payload: AskAnswerPayload) {
+        answers++
         afterAnswer?.invoke()
     }
 
     override suspend fun cancelRequest(requestId: String, payload: AskCancelPayload) {
+        cancels++
         afterCancel?.invoke()
     }
 }
