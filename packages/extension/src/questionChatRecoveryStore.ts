@@ -19,6 +19,17 @@ import { z } from "zod";
 const RECOVERY_MANIFEST = "manifest.json";
 const RECOVERY_HASH = /^[a-f0-9]{64}$/;
 
+const QuestionChatRecoveryCommandSchema = z.object({
+  commandHash: z.string().regex(RECOVERY_HASH),
+  fingerprint: z.string().regex(RECOVERY_HASH),
+  kind: z.enum(["send", "stop"]),
+  state: z.enum(["pending", "accepted"]),
+  mode: z.enum(["turn", "steer"]).optional(),
+  expiresAt: z.number().finite().nonnegative()
+}).strict();
+
+export type QuestionChatRecoveryCommand = z.infer<typeof QuestionChatRecoveryCommandSchema>;
+
 const QuestionChatRecoveryManifestSchema = z.object({
   version: z.literal(2),
   requestId: z.string().min(1).max(200),
@@ -28,6 +39,8 @@ const QuestionChatRecoveryManifestSchema = z.object({
   privateSessionPath: z.string().min(1).max(4_000),
   chatBoundaryId: z.string().min(1).max(400).nullable(),
   sequence: z.number().int().nonnegative(),
+  // Optional for existing v2 manifests. Contains hashes/outcomes, never messages.
+  commands: z.array(QuestionChatRecoveryCommandSchema).max(256).optional(),
   model: z.object({
     id: z.string().min(1).max(400),
     source: z.enum(["postbox-settings", "pi-default"]),
@@ -88,11 +101,10 @@ export class FileQuestionChatRecoveryStore implements QuestionChatRecoveryStore 
       try {
         records.push(this.loadDirectory(runtimeDirectory));
       } catch {
-        try {
-          this.removeDirectory(runtimeDirectory);
-        } catch (error) {
-          if (!isMissingPathError(error)) throw error;
-        }
+        // Missing/partial/corrupt metadata must not destroy the private session
+        // or its execution ledger. Skip it for operator repair; never follow
+        // unsafe session paths. Explicit owned cleanup can still remove it.
+        continue;
       }
     }
     return records;
@@ -134,7 +146,7 @@ export class FileQuestionChatRecoveryStore implements QuestionChatRecoveryStore 
     this.validateRuntimeDirectory(runtimeDirectory);
     const manifestPath = join(runtimeDirectory, RECOVERY_MANIFEST);
     const manifestStat = lstatSync(manifestPath);
-    if (!manifestStat.isFile() || manifestStat.isSymbolicLink()) {
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.size > 128 * 1024) {
       throw new Error("Question Chat recovery manifest is not a regular file");
     }
     const manifest = QuestionChatRecoveryManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));

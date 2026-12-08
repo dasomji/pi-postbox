@@ -1,8 +1,8 @@
 {
   "protocolVersion": "0.1.12",
   "fingerprint": "db4d2b1e8f89832c4e34fd52988929de6cda9a72e7f6f27bf44d861beb56946c",
-  "androidVersionName": "0.6.2",
-  "androidVersionCode": 19,
+  "androidVersionName": "0.6.3",
+  "androidVersionCode": 20,
   "wireValues": {
     "semanticStates": [
       "working",
@@ -104,8 +104,8 @@
     "health": {
       "ok": true,
       "service": "pi-postbox",
-      "version": "0.5.35",
-      "buildId": "0.5.35+contract",
+      "version": "0.5.36",
+      "buildId": "0.5.36+contract",
       "protocolVersion": "0.1.12",
       "profile": {
         "kind": "production",

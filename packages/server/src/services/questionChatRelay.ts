@@ -505,10 +505,21 @@ export class QuestionChatRelay {
       expiresAt: Number.POSITIVE_INFINITY
     };
     commands.set(commandId, retained);
-    void result.finally(() => {
+    void result.then((outcome) => {
+      // A relay timeout is not the extension's command outcome. A same-ID retry
+      // must be able to ask the extension again (which deduplicates in-flight work).
+      if (outcome.status === "unavailable" && ![
+        "invalid_command", "duplicate_command", "wrong_owner", "request_missing",
+        "request_not_pending", "forbidden_origin"
+      ].includes(outcome.error.code)) {
+        if (commands.get(commandId) === retained) commands.delete(commandId);
+        return;
+      }
       retained.settled = true;
       retained.expiresAt = this.now() + this.commandDedupeTtlMs;
-    }).catch(() => undefined);
+    }, () => {
+      if (commands.get(commandId) === retained) commands.delete(commandId);
+    });
     return result;
   }
 

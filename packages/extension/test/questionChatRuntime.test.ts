@@ -1,4 +1,5 @@
 // postbox:reads-fixtures-only -- all read paths belong to mkdtemp fixtures and their private runtime/fork directories.
+import { createHash } from "node:crypto";
 import { SessionManager, type CreateAgentSessionOptions, type CreateAgentSessionResult, type PromptOptions } from "@earendil-works/pi-coding-agent";
 import { rmSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +12,7 @@ import {
   QuestionChatRuntimeRegistry
 } from "../src/questionChatRuntime.js";
 import { REPOSITORY_EVIDENCE_TOOL_NAMES } from "../src/repositoryEvidenceTools.js";
+import { FileQuestionChatRecoveryStore } from "../src/questionChatRecoveryStore.js";
 import { PROPOSE_ANSWER_TOOL_NAME } from "../src/proposeAnswerTool.js";
 
 function freshSource(cwd: string) {
@@ -137,10 +139,10 @@ describe("Pi Question Chat runtime adapter", () => {
     await expect(registry.cleanupAll("session-owner")).resolves.toBeUndefined();
   });
 
-  it("persists a private versioned recovery manifest before events and reopens the same transcript after reload", async () => {
+  it("persists recovery metadata and deduplicates a lost accepted ACK after reload and message finalization", async () => {
     const fixture = createSourceFixture();
     const privateRoot = join(fixture.root, "private-chats");
-    const sessions: Array<{ abort: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }> = [];
+    const sessions: Array<{ abort: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn> }> = [];
     let activeManager: SessionManager | undefined;
     const createSession = vi.fn(async (options: CreateAgentSessionOptions) => {
       activeManager = options.sessionManager;
@@ -285,12 +287,182 @@ describe("Pi Question Chat runtime adapter", () => {
     expect(result.status === "recovered" && result.snapshot.sequence).toBeGreaterThanOrEqual(observedSequences.at(-1)!);
     expect(createSession).toHaveBeenCalledTimes(2);
     expect(recoveredPropose).not.toHaveBeenCalled();
+    // The browser never received the first ACK. Its stable ID must still be
+    // accepted after registry.suspendAll() cleared RAM and finalized fork IDs
+    // replaced the transient client command ID.
+    await expect(reloaded.send("ask-recover", "session-owner", {
+      clientCommandId: "persisted-command", message: "Explain recovery."
+    })).resolves.toMatchObject({ status: "accepted", mode: "turn" });
+    expect(sessions[0]!.prompt).toHaveBeenCalledOnce();
+    expect(sessions[1]!.prompt).not.toHaveBeenCalled();
+    const durableCommands = JSON.parse(readFileSync(manifestPath, "utf8")).commands;
+    expect(durableCommands).toEqual([expect.objectContaining({ state: "accepted", mode: "turn" })]);
+    expect(JSON.stringify(durableCommands)).not.toContain("Explain recovery.");
+    expect(JSON.stringify(durableCommands)).not.toContain("persisted-command");
+    // Write-ahead uncertainty is also non-replayable: emulate reload before
+    // the accepted-outcome write made it to the manifest.
+    const interrupted = JSON.parse(readFileSync(manifestPath, "utf8"));
+    interrupted.commands[0].state = "pending";
+    await reloaded.suspendAll();
+    writeFileSync(manifestPath, JSON.stringify(interrupted));
+    const uncertain = new QuestionChatRuntimeRegistry(adapter);
+    await uncertain.reconcile("session-owner", [{ requestId: "ask-recover", forkKind: "fresh", action: "recover" }]);
+    await expect(uncertain.send("ask-recover", "session-owner", {
+      clientCommandId: "persisted-command", message: "Explain recovery."
+    })).rejects.toMatchObject({ code: "invalid_command", message: expect.stringContaining("may have been sent") });
+    expect(sessions[2]!.prompt).not.toHaveBeenCalled();
+
     for (const [options] of createSession.mock.calls) expectReadOnlyEvidenceTools(options);
-    await reloaded.cleanup("ask-recover");
+    await uncertain.cleanup("ask-recover");
     expect(existsSync(runtimeDir)).toBe(false);
   });
 
-  it("deletes corrupt manifests and private-session symlink escapes without following them", async () => {
+  it("returns acceptance and emits started/generating despite an outcome-write failure, then fails closed on reload", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "write-ahead");
+    const disk = new FileQuestionChatRecoveryStore(privateRoot);
+    const write = vi.spyOn(disk, "write");
+    // Use the prototype to avoid recursively entering the spy.
+    write.mockImplementation((manifest) => {
+      if (manifest.commands?.some((command) => command.state === "accepted")) throw new Error("simulated outcome write failure");
+      FileQuestionChatRecoveryStore.prototype.write.call(disk, manifest);
+    });
+    const prompt = vi.fn(async (_text: string, options: PromptOptions) => {
+      expect(disk.load("ask-write-ahead").manifest.commands?.[0]?.state).toBe("pending");
+      options.preflightResult?.("started");
+    });
+    const options = {
+      agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async () => ({ session: {
+        model: { provider: "test-provider", id: "source-model" }, prompt,
+        abort: async () => undefined, dispose: () => undefined
+      }, extensionsResult: { extensions: [], errors: [], runtime: undefined } }) as unknown as CreateAgentSessionResult
+    };
+    const registry = new QuestionChatRuntimeRegistry(new PiQuestionChatRuntimeAdapter({ ...options, recoveryStore: disk }));
+    await registry.activate({ requestId: "ask-write-ahead", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    const command = { clientCommandId: "stable-command", message: "Do not repeat model work" };
+    const events: QuestionChatEvent[] = [];
+    registry.subscribe("ask-write-ahead", (event) => events.push(event));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await expect(registry.send("ask-write-ahead", "owner", command)).resolves.toMatchObject({ status: "accepted", mode: "turn" });
+      await expect(registry.send("ask-write-ahead", "owner", command)).resolves.toMatchObject({ status: "accepted" });
+      expect(events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: "message.started", message: expect.objectContaining({ id: "stable-command" }) }),
+        expect.objectContaining({ type: "lifecycle", state: "generating" })
+      ]));
+      expect(warning).toHaveBeenCalledOnce();
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(command.message);
+      expect(disk.load("ask-write-ahead").manifest.commands?.[0]?.state).toBe("pending");
+    } finally { warning.mockRestore(); }
+    await registry.suspendAll();
+    write.mockRestore();
+    const reloaded = new QuestionChatRuntimeRegistry(new PiQuestionChatRuntimeAdapter({ ...options, privateRoot }));
+    const [recovered] = await reloaded.reconcile("owner", [{ requestId: "ask-write-ahead", forkKind: "fresh", action: "recover" }]);
+    expect(recovered?.status).toBe("recovered");
+    await expect(reloaded.send("ask-write-ahead", "owner", command)).rejects.toMatchObject({ code: "invalid_command" });
+    expect(prompt).toHaveBeenCalledOnce();
+    await reloaded.cleanup("ask-write-ahead");
+  });
+
+  it("removes a definitively rejected Stop receipt when abort throws", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "rejected-stop");
+    const abort = vi.fn(async () => undefined).mockRejectedValueOnce(new Error("abort rejected"));
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      privateRoot, agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async () => ({ session: {
+        model: { provider: "test-provider", id: "source-model" },
+        prompt: async (_text: string, options: PromptOptions) => { options.preflightResult?.("started"); },
+        abort, dispose: () => undefined
+      }, extensionsResult: { extensions: [], errors: [], runtime: undefined } }) as unknown as CreateAgentSessionResult
+    });
+    const runtime = await adapter.create({ requestId: "ask-stop-rejection", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    await runtime.send({ clientCommandId: "send", message: "start" });
+    await expect(runtime.stop({ clientCommandId: "same-stop" })).rejects.toThrow("abort rejected");
+    const disk = new FileQuestionChatRecoveryStore(privateRoot);
+    expect(disk.load("ask-stop-rejection").manifest.commands?.filter((receipt) => receipt.kind === "stop")).toEqual([]);
+    await expect(runtime.stop({ clientCommandId: "same-stop" })).resolves.toMatchObject({ status: "accepted" });
+    expect(abort).toHaveBeenCalledTimes(2);
+    await runtime.terminate();
+  });
+
+  it("returns an accepted Stop when cleanup deletes its manifest while abort is pending", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "cleanup-stop");
+    let finishAbort!: () => void;
+    const abort = vi.fn(async () => undefined).mockImplementationOnce(() => new Promise<void>((resolve) => { finishAbort = resolve; }));
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      privateRoot, agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async () => ({ session: {
+        model: { provider: "test-provider", id: "source-model" },
+        prompt: async (_text: string, options: PromptOptions) => { options.preflightResult?.("started"); },
+        abort, dispose: () => undefined
+      }, extensionsResult: { extensions: [], errors: [], runtime: undefined } }) as unknown as CreateAgentSessionResult
+    });
+    const runtime = await adapter.create({ requestId: "ask-cleanup-stop", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    await runtime.send({ clientCommandId: "send", message: "start" });
+    const stop = runtime.stop({ clientCommandId: "stop" });
+    await runtime.terminate();
+    expect(readdirSync(privateRoot)).toEqual([]);
+    finishAbort();
+    await expect(stop).resolves.toMatchObject({ status: "accepted", clientCommandId: "stop" });
+    expect(readdirSync(privateRoot)).toEqual([]);
+  });
+
+  it("skips empty/corrupt manifests without deleting the private session or a colliding activation", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "partial-manifest");
+    const disk = new FileQuestionChatRecoveryStore(privateRoot);
+    const fake = fakeCreateSession();
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      recoveryStore: disk, agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: fake.create
+    });
+    const runtime = await adapter.create({ requestId: "preserve-corrupt", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    const original = disk.load("preserve-corrupt");
+    await runtime.suspend();
+    const sessionBytes = readFileSync(original.privateSessionPath, "utf8");
+    for (const corrupt of ["", "{partial", '{"version":2}']) {
+      writeFileSync(join(original.runtimeDirectory, "manifest.json"), corrupt);
+      expect(disk.list()).toEqual([]);
+      expect(readFileSync(original.privateSessionPath, "utf8")).toBe(sessionBytes);
+    }
+    await expect(adapter.create({ requestId: "preserve-corrupt", ownerSessionId: "owner", source: freshSource(fixture.cwd) })).rejects.toMatchObject({ code: "runtime_failure" });
+    expect(readFileSync(original.privateSessionPath, "utf8")).toBe(sessionBytes);
+    disk.remove("preserve-corrupt");
+  });
+
+  it("does not evict unexpired durable receipts when its command capacity fills", async () => {
+    const fixture = createSourceFixture();
+    const prompt = vi.fn(async (_text: string, options: PromptOptions) => { options.preflightResult?.("started"); });
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      privateRoot: join(fixture.root, "bounded-receipts"), agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async () => ({ session: {
+        model: { provider: "test-provider", id: "source-model" }, prompt,
+        abort: async () => undefined, dispose: () => undefined
+      }, extensionsResult: { extensions: [], errors: [], runtime: undefined } }) as unknown as CreateAgentSessionResult
+    });
+    const runtime = await adapter.create({ requestId: "ask-capacity", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      for (let index = 0; index < 256; index++) await runtime.send({ clientCommandId: `id-${index}`, message: "bounded test" });
+      await expect(runtime.send({ clientCommandId: "over-capacity", message: "must not execute" })).rejects.toMatchObject({ code: "rate_limited" });
+      await expect(runtime.send({ clientCommandId: "id-0", message: "bounded test" })).resolves.toMatchObject({ status: "accepted", mode: "turn" });
+      expect(prompt).toHaveBeenCalledTimes(256);
+      clock.mockReturnValue(now + 5 * 60_000 + 1);
+      await expect(runtime.send({ clientCommandId: "after-expiry", message: "new work" })).resolves.toMatchObject({ status: "accepted" });
+      expect(prompt).toHaveBeenCalledTimes(257);
+    } finally { clock.mockRestore(); await runtime.terminate(); }
+  });
+
+  it("preserves unreadable recovery directories and refuses private-session symlinks without following them", async () => {
     const fixture = createSourceFixture();
     const privateRoot = join(fixture.root, "private-chats");
     mkdirSync(privateRoot, { recursive: true, mode: 0o700 });
@@ -305,7 +477,7 @@ describe("Pi Question Chat runtime adapter", () => {
       createAgentSession: fake.create
     });
     expect(adapter.listRecoveryOffers()).toEqual([]);
-    expect(existsSync(corruptDir)).toBe(false);
+    expect(existsSync(corruptDir)).toBe(true);
 
     const registry = new QuestionChatRuntimeRegistry(adapter);
     await registry.activate({
@@ -313,7 +485,7 @@ describe("Pi Question Chat runtime adapter", () => {
       ownerSessionId: "session-owner",
       source: freshSource(fixture.cwd)
     });
-    const runtimeDir = join(privateRoot, readdirSync(privateRoot)[0]!);
+    const runtimeDir = join(privateRoot, createHash("sha256").update("ask-symlink").digest("hex"));
     const manifest = JSON.parse(readFileSync(join(runtimeDir, "manifest.json"), "utf8"));
     await registry.suspendAll();
     const outside = join(fixture.root, "outside.jsonl");
@@ -322,7 +494,7 @@ describe("Pi Question Chat runtime adapter", () => {
     symlinkSync(outside, manifest.privateSessionPath);
 
     expect(adapter.listRecoveryOffers()).toEqual([]);
-    expect(existsSync(runtimeDir)).toBe(false);
+    expect(existsSync(runtimeDir)).toBe(true);
     expect(readFileSync(outside, "utf8")).toBe("outside must survive\n");
 
     await registry.activate({
@@ -330,14 +502,14 @@ describe("Pi Question Chat runtime adapter", () => {
       ownerSessionId: "session-owner",
       source: freshSource(fixture.cwd)
     });
-    const internalDir = join(privateRoot, readdirSync(privateRoot)[0]!);
+    const internalDir = join(privateRoot, createHash("sha256").update("ask-internal-symlink").digest("hex"));
     const internalManifest = JSON.parse(readFileSync(join(internalDir, "manifest.json"), "utf8"));
     await registry.suspendAll();
     const realSessionPath = `${internalManifest.privateSessionPath}.real`;
     renameSync(internalManifest.privateSessionPath, realSessionPath);
     symlinkSync(realSessionPath, internalManifest.privateSessionPath);
     expect(adapter.listRecoveryOffers()).toEqual([]);
-    expect(existsSync(internalDir)).toBe(false);
+    expect(existsSync(internalDir)).toBe(true);
   });
 
   it("deletes owned disk-only recovery manifests on replacement after reload", async () => {
@@ -580,6 +752,11 @@ describe("Pi Question Chat runtime adapter", () => {
       expect(runtime.snapshot.state).toBe("ready");
       expect(runtime.snapshot.messages).toEqual([]);
       expect(events).toEqual([]);
+      const disk = new FileQuestionChatRecoveryStore(join(fixture.root, "private-chats"));
+      expect(disk.load("handled-input").manifest.commands).toEqual([]);
+      prompt.mockImplementationOnce(async (_text, options) => { options.preflightResult?.("started"); });
+      await expect(runtime.send({ clientCommandId: "handled", message: "Handled by Pi" })).resolves.toMatchObject({ status: "accepted" });
+      expect(prompt).toHaveBeenCalledTimes(2);
     } finally {
       await runtime.terminate();
       rmSync(fixture.root, {recursive: true, force: true});
@@ -1070,6 +1247,22 @@ describe("Pi Question Chat runtime adapter", () => {
     expect(send).toHaveBeenCalledTimes(256);
     for (const finish of finishes) finish();
     await expect(Promise.all(pending)).resolves.toHaveLength(256);
+  });
+
+  it("retries a transient pre-acceptance runtime_busy result with the same ID", async () => {
+    const runtime = {
+      snapshot: { requestId: "ask-transient", state: "ready", forkKind: "fresh", model: { id: "test", source: "postbox-settings" }, sequence: 0, messages: [] },
+      send: vi.fn().mockRejectedValueOnce(new QuestionChatRuntimeError("runtime_busy", "Turn still starting"))
+        .mockResolvedValue({ status: "accepted", clientCommandId: "same-id", mode: "steer" }),
+      subscribe: vi.fn(() => () => undefined), terminate: vi.fn(async () => undefined)
+    };
+    const registry = new QuestionChatRuntimeRegistry({ create: vi.fn(async () => runtime) } as any);
+    await registry.activate({ requestId: "ask-transient", ownerSessionId: "owner", source: freshSource("/repo") });
+    const command = { clientCommandId: "same-id", message: "Steer once" };
+    await expect(registry.send("ask-transient", "owner", command)).rejects.toMatchObject({ code: "runtime_busy" });
+    await expect(registry.send("ask-transient", "owner", command)).resolves.toMatchObject({ status: "accepted", mode: "steer" });
+    await expect(registry.send("ask-transient", "owner", command)).resolves.toMatchObject({ status: "accepted" });
+    expect(runtime.send).toHaveBeenCalledTimes(2);
   });
 
   it("retains failed command outcomes and rejects conflicting stable command reuse", async () => {

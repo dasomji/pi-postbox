@@ -70,6 +70,35 @@ The browser activates a fresh session with `POST /api/requests/:requestId/chat`.
 
 Messages use `POST /api/requests/:requestId/chat/messages` with `{ "clientCommandId": "...", "message": "..." }`; Stop uses `POST /api/requests/:requestId/chat/stop` with the same bounded `clientCommandId` shape. The id makes retries idempotent. An accepted send returns `mode: "turn" | "steer"`; commands are rejected while the extension is offline rather than queued. This is a coordinated pre-release wire rename: server, extension, and browser ship together, and the former mode term is not accepted.
 
+Command deduplication retains in-flight work and bounded settled outcomes in RAM
+(default five-minute lifetime). The relay releases transient failures such as
+`command_timeout` or `extension_offline`, so explicit same-ID retries can query the
+extension again. The extension deduplicates still-running/accepted work, releases
+known pre-acceptance failures such as `runtime_busy`, and retains ambiguous runtime
+failures that may have started work. Clients must bound their retry window below
+the retention lifetime; Android expires its slot four minutes after first dispatch.
+An accepted ACK may omit `mode` for older extension peers; clients must treat it as
+accepted with unknown mode rather than retrying it indefinitely.
+
+Execution deduplication also survives Pi reload independently of transient relay
+and registry caches. The private v2 recovery manifest may contain up to 256 recent
+command receipts: hashed IDs and payload fingerprints, command kind, accepted
+mode, expiry and pending/accepted disposition. It contains no command message
+text. A write-ahead receipt is persisted before SDK invocation/abort; acceptance
+is then recorded before acknowledging when storage is available. If outcome
+bookkeeping fails after SDK acceptance, the live command still returns accepted
+and emits its normal events, while the durable receipt remains uncertain. Known
+preflight rejections and failed aborts remove their receipts. Recovered accepted commands return their
+original acknowledgement without starting a turn or aborting a newer one. A
+recovered pending receipt returns non-retryable `invalid_command` with a “may
+have been sent — check the transcript” message. Unexpired receipts are never
+evicted to make room; capacity rejects new commands until receipts expire after
+five minutes. Existing manifests without receipts remain readable. Transcript
+finalization may renumber messages without changing these execution receipts.
+Recovery discovery skips unreadable/corrupt manifests without deleting their
+private session directories; they remain available for explicit repair or owned
+cleanup.
+
 Every correlated server-to-extension request/response command has a relay `requestId`; one-way notifications such as `chat.cleanup` do not require one. The extension response must carry that matching correlation id, and Question Chat payloads also carry the owning Postbox Question id. The principal command/result pairs are:
 
 | Server command | Extension result |
@@ -312,7 +341,7 @@ Package-local autostart is a client recovery behavior for `write_question` and t
 - Treat `requestId`, `sessionId`, `machineId`, and `projectId` as stable protocol identifiers.
 - Handle unknown fields gracefully.
 - Use `/healthz` to confirm service and protocol version before relying on newer fields.
-- Package 0.5.35 uses protocol 0.1.12 and Android 0.6.2 (versionCode 19). Android 0.6.2 connects to several Postbox servers at once (unified inbox) and disables decisions for offline servers. Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
+- Package 0.5.36 uses protocol 0.1.12 and Android 0.6.3 (versionCode 20). Android 0.6.2 connects to several Postbox servers at once (unified inbox) and disables decisions for offline servers. Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
 - Question Chat uses `forkKind: "fresh"`. Legacy exact-fork manifests are discarded on recovery; update the server, extension and clients together.
 - Package version 0.2.6 retains protocol compatibility version 0.1.8 and updates Android 0.4.1 to submit the current Question revision required by the Answer endpoint. Package version 0.2.5 retains protocol compatibility version 0.1.8, prevents stale durable owner counts from hiding locally tracked open Questions in status surfaces, makes published package updates robust on npm 11, and prebuilds the shared protocol before clean-checkout test runs. Package version 0.2.3 retains protocol compatibility version 0.1.8 and adds validated npm Trusted Publishing from pushes to the main branch through GitHub Actions OIDC. Package version 0.2.2 retained protocol compatibility version 0.1.8 and changed release packaging metadata only. Package version 0.2.1 introduced protocol compatibility version 0.1.8, adds server-enforced bulk-read limits and paged status/history/owner envelopes, emits compact stateless cursors, and omits inactive owners by default. Matching extension/server/protocol builds are required. Package version 0.2.0 used protocol 0.1.7, merged Question creation and updates into the model-facing `write_question` tool, and extended create receipts with current content/ownership revisions and lifecycle status. Package version 0.1.9 used protocol 0.1.6 and required ambiguity on new Questions, simplified model-facing parent/expiry fields, renamed legacy option `meaning` to `impact`, removed top-level handoff context and per-option context, removed reconstructed Question Chat, and used exact-fork Chat only. Package version 0.1.8 added single-Question receipt disposition and suppressed autostart when exact live-profile identity proved that `/reload` retained an incompatible protocol dependency; a full Pi restart was then required. Package version 0.1.7 added compact recovery views, explicit exact-owner schemas, and a compact model-facing update schema.
 - V1 has no app-level authentication; restrict network reachability with Tailscale/lizardtail or an external auth proxy.

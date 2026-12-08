@@ -3,7 +3,7 @@
 Start with the [install guide](../../apps/android/README.md) and
 [verification contract](verify.md). The app is independent of npm release identity:
 read `versionName`/`versionCode` in `app/build.gradle.kts` and the protocol package
-before reporting compatibility. Currently those are Android **0.6.2 (19)** and
+before reporting compatibility. Currently those are Android **0.6.3 (20)** and
 protocol **0.1.12**. A root npm patch does not automatically bump the APK.
 
 ## Generated boundary and temporary Chat state
@@ -52,7 +52,54 @@ cancellable bounded I/O. `QuestionChatOwner.kt` alone owns selected-question
 bootstrap, snapshot/event sequencing, reconnect and stale-generation rejection.
 Open/buffer SSE before fetching the authoritative snapshot; reconnect must take a
 new snapshot before applying events. Keep this separate from the dashboard state
-stream. Backgrounding cancels work; resume reconstructs it from the live runtime.
+stream. Backgrounding closes stream/bootstrap/reconnect work; an already-dispatched
+command may finish within its 70-second deadline while paused. Terminal resolution,
+key replacement and disposal cancel it and reject stale ACKs.
+
+Send and Steer share one unresolved operation. An authoritative running turn keeps
+Stop available alongside Steer, even while a Send is unresolved; Stop supersedes
+that Send and restores its text for review. UUID command IDs survive only in a
+single bounded RAM retry slot (8,000 characters for Send/Steer, ID only for Stop).
+A runtime failure releases the slot with a reviewable draft; it is not replayed.
+An ACK changes feedback, never transcript or lifecycle; its optional `turn`/`steer`
+mode comes from the server. Missing/future modes mean accepted with unknown mode.
+Unmatched ACK IDs release the slot, restore the draft and resynchronize.
+
+Ambiguous outcomes synchronize before offering explicit same-ID Retry. Retry and
+Discard identify the operation and preview its text. Discard, a definitive Retry
+rejection, or expiry returns the text to the draft with a warning that it may have
+been sent. The four-minute retry deadline uses Android `SystemClock.elapsedRealtime()`
+from **first** dispatch, so deep sleep counts toward expiry. Retry, foreground
+entry and fresh-snapshot promotion each check the elapsed deadline independently
+of the uptime-based coroutine delay. Foreground entry starts a fresh reconnect
+budget as user intent. Retry, pause and rotation never extend the command deadline;
+it expires before the server/extension default five-minute dedupe lifetime. No command replays
+implicitly. A completed or changed authoritative turn clears an unconfirmed Stop;
+a Stop retry is discarded only for a later user-message count or a completed
+turn, so snapshot renumbering of the same messages preserves it.
+
+Key changes retain only bounded text drafts for up to eight released Question
+keys in RAM (at most 16,002 characters each when restoring alongside a newer draft);
+command IDs and transcripts are released. Plain unsent drafts retain their ordinary
+status rather than acquiring an unconfirmed-send warning. A restored superseded
+Send/Steer draft clears when a user message with its command ID is observed. A combined draft must be shortened to
+8,000 characters before sending. Disposal and process recreation retain no local
+Chat state. Terminal state blocks probe, activation, resume, parse and late ACK
+work even when no snapshot exists yet. Owner/command diagnostic strings redact
+private data.
+
+EOF, failure and invalid/gapped frames close the old stream before reconnect.
+Consecutive failed retries wait 0.5, 1, 2, 4 and 8 seconds, then require explicit
+Retry. An ONLINE snapshot alone does not reset that budget: the stream must remain
+online for 30 seconds or deliver a live runtime event. Rapid snapshot/EOF cycles
+therefore exhaust the budget. Backgrounding cancels the delay. A `chat_not_started` result requires
+explicit **Start Chat**; discovery/reconnect cannot silently create a new runtime.
+Stream opening has a 10-second deadline and the fresh snapshot has a 15-second
+deadline. A 64-event synchronization buffer forces resynchronization on overflow.
+`QuestionChatRecoveryTest` uses virtual time for expiry, command races and lifecycle
+recovery. The repository privacy guard covers recovery and Question UI/ViewModel
+code, including fully qualified sink calls. The workflow test checks the durable
+answer store receives no Chat writes.
 
 Chat transcript, composer, tools and rendered Markdown are in-memory state. They
 must not enter SavedState, preferences, diagnostics or the encrypted Question
@@ -71,7 +118,7 @@ image galleries have their own bounded loader/viewer.
 `QuestionChatUi.kt` bounds the transcript with a weighted `LazyColumn` and gives
 the bottom composer one IME inset ownership path. Duplicating outer `imePadding`
 can double-consume space and push the composer out of view. Keep Send/Steer/Stop
-in the same accessible action slot, 48dp starter hit targets and explicit partial
+in accessible 48dp action slots, 48dp starter hit targets and explicit partial
 Stopped/Interrupted labels. The note editor has its own keyboard/scroll behavior;
 check both entry surfaces when changing insets.
 

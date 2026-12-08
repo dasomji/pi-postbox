@@ -1,9 +1,10 @@
 package dev.pi.postbox.questionchat
 
+import android.os.SystemClock
 import dev.pi.postbox.protocol.PostboxProtocolMismatchException
 import dev.pi.postbox.protocol.ProtocolMismatch
 import java.io.Closeable
-import java.util.concurrent.atomic.AtomicLong
+import java.util.UUID
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CancellationException
@@ -17,6 +18,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 
 private val questionChatStarterPrompts = mapOf(
     QuestionChatStarter.ELABORATE to "Explain the asking agent's language and intent in this question.",
@@ -42,6 +45,7 @@ sealed interface QuestionChatIntent {
     data class SetForeground(val foreground: Boolean) : QuestionChatIntent
     data object ActivateExact : QuestionChatIntent
     data object Retry : QuestionChatIntent
+    data object DiscardRetry : QuestionChatIntent
     data class DraftChanged(val text: String) : QuestionChatIntent
     data object SendDraft : QuestionChatIntent
     data class SendStarter(val starter: QuestionChatStarter) : QuestionChatIntent
@@ -68,10 +72,24 @@ data class QuestionChatSessionUiState(
     val connection: QuestionChatConnectionState
 )
 
-data class QuestionChatPendingSend(
+enum class QuestionChatCommandKind { SEND, STEER, STOP }
+
+internal const val QUESTION_CHAT_RETRY_LIFETIME_MS = 4 * 60_000L
+
+enum class QuestionChatCommandPhase { IN_FLIGHT, RESYNCHRONIZING, RETRYABLE }
+
+/** A single bounded RAM-only operation. Never include its payload in diagnostics. */
+class QuestionChatPendingCommand(
     val clientCommandId: String,
-    val message: String
-)
+    val message: String?, // null means Stop
+    val phase: QuestionChatCommandPhase = QuestionChatCommandPhase.IN_FLIGHT,
+    val firstDispatchMs: Long,
+    val kind: QuestionChatCommandKind = if (message == null) QuestionChatCommandKind.STOP else QuestionChatCommandKind.SEND,
+    val targetUserMessageCount: Int? = null
+) {
+    fun withPhase(phase: QuestionChatCommandPhase) = QuestionChatPendingCommand(clientCommandId, message, phase, firstDispatchMs, kind, targetUserMessageCount)
+    override fun toString(): String = "QuestionChatPendingCommand(redacted)"
+}
 
 data class QuestionChatRenderedAssistantMessage(
     val sourceText: String,
@@ -85,13 +103,18 @@ data class QuestionChatOwnerState(
     val activation: QuestionChatActivationUiState = QuestionChatActivationUiState.Idle,
     val session: QuestionChatSessionUiState? = null,
     val draftText: String = "",
-    val pendingSend: QuestionChatPendingSend? = null,
-    val pendingStopCommandId: String? = null,
+    val pendingCommand: QuestionChatPendingCommand? = null,
+    val lastAcceptedMode: QuestionChatSendMode? = null,
+    val terminal: Boolean = false,
+    val requiresExplicitStart: Boolean = false,
+    val draftNeedsReview: Boolean = false,
     val actionUnavailable: QuestionChatAvailabilityError? = null,
     val actionMessage: String? = null,
     val composerFocusToken: Long = 0L,
     val renderedAssistantMessages: Map<String, QuestionChatRenderedAssistantMessage> = emptyMap()
-)
+) {
+    override fun toString(): String = "QuestionChatOwnerState(redacted)"
+}
 
 open class QuestionChatOwner(
     private val httpClient: QuestionChatHttpClient,
@@ -99,9 +122,11 @@ open class QuestionChatOwner(
     private val scope: CoroutineScope,
     private val onProtocolMismatch: (ProtocolMismatch) -> Unit = {},
     private val markdownParser: SafeMarkdownParser = SafeMarkdownParser(),
-    private val markdownParserDispatcher: CoroutineDispatcher = defaultQuestionChatMarkdownParserDispatcher
+    private val markdownParserDispatcher: CoroutineDispatcher = defaultQuestionChatMarkdownParserDispatcher,
+    private val newCommandId: () -> String = { UUID.randomUUID().toString() },
+    private val reconnectDelaysMs: List<Long> = listOf(500, 1_000, 2_000, 4_000, 8_000),
+    private val monotonicMillis: () -> Long = { SystemClock.elapsedRealtime() }
 ) : Closeable {
-    private val commandCounter = AtomicLong(0)
     private val mutableState = MutableStateFlow(QuestionChatOwnerState())
     private val mutableIdle = MutableStateFlow(true)
     private val activeJobs = linkedSetOf<Job>()
@@ -109,6 +134,22 @@ open class QuestionChatOwner(
     private var generation = 0L
     private var synchronizeAttempt = 0L
     private var synchronizeJob: Job? = null
+    private var bootstrapJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var reconnectCount = 0
+    private var bootstrapAttempt = 0L
+    private var commandJob: Job? = null
+    private var retryExpiryJob: Job? = null
+    // Text only, bounded ordinary RAM; never retain an old command ID or runtime.
+    private class ReleasedDraft(val text: String, val needsReview: Boolean) {
+        override fun toString() = "ReleasedDraft(redacted)"
+    }
+    private class RestoredCommandDraft(val commandId: String, val text: String) {
+        override fun toString() = "RestoredCommandDraft(redacted)"
+    }
+    private val releasedDrafts = linkedMapOf<QuestionChatBindingKey, ReleasedDraft>()
+    private var restoredCommandDraft: RestoredCommandDraft? = null
+    private var healthyStreamJob: Job? = null
     private var eventConnection: QuestionChatEventConnection? = null
 
     val state: StateFlow<QuestionChatOwnerState> = mutableState.asStateFlow()
@@ -116,12 +157,24 @@ open class QuestionChatOwner(
 
     open fun bind(key: QuestionChatBindingKey?) = reduce {
         if (mutableState.value.key == key) return@reduce
+        restorePendingDraft()
+        mutableState.value.key?.let { oldKey ->
+            if (!mutableState.value.terminal && mutableState.value.draftText.isNotEmpty()) {
+                releasedDrafts[oldKey] = ReleasedDraft(mutableState.value.draftText, mutableState.value.draftNeedsReview)
+                while (releasedDrafts.size > 8) releasedDrafts.remove(releasedDrafts.keys.first())
+            }
+        }
+        val restoredDraft = releasedDrafts.remove(key)
+        restoredCommandDraft = null
         val isForeground = mutableState.value.isForeground
         generation += 1
         cancelActiveWork()
+        reconnectCount = 0
         mutableState.value = QuestionChatOwnerState(
             key = key,
-            isForeground = isForeground
+            isForeground = isForeground,
+            draftText = restoredDraft?.text.orEmpty(),
+            draftNeedsReview = restoredDraft?.needsReview ?: false
         )
         if (key != null && isForeground) {
             startProbe(key, generation)
@@ -131,82 +184,100 @@ open class QuestionChatOwner(
     open fun dispatch(intent: QuestionChatIntent) = reduce {
         when (intent) {
             is QuestionChatIntent.SetForeground -> {
+                if (intent.foreground) expireRetryIfNeeded()
                 val current = mutableState.value
+                if (current.isForeground == intent.foreground) return@reduce
                 mutableState.value = current.copy(isForeground = intent.foreground)
                 val key = current.key ?: return@reduce
+                if (current.terminal) return@reduce
                 if (intent.foreground) {
-                    if (mutableState.value.knownStarted) {
-                        startSynchronize(key, generation)
-                    } else if (mutableState.value.activation == QuestionChatActivationUiState.Idle) {
-                        startProbe(key, generation)
-                    }
+                    reconnectCount = 0
+                    if (current.knownStarted) startSynchronize(key, generation) else startProbe(key, generation)
                 } else {
-                    generation += 1
-                    cancelActiveWork()
+                    // A bounded dispatched command can finish through rotation/app switching.
+                    // Fence and cancel only stream/bootstrap/parse/reconnect work.
+                    synchronizeAttempt += 1
+                    bootstrapAttempt += 1
+                    cancelActiveWork(keepCommand = true)
                     mutableState.value = mutableState.value.copy(
                         activation = QuestionChatActivationUiState.Idle,
-                        pendingSend = null,
-                        pendingStopCommandId = null,
-                        actionUnavailable = null,
-                        actionMessage = null,
-                        session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.OFFLINE)
+                        session = current.session?.copy(connection = QuestionChatConnectionState.OFFLINE)
                     )
                 }
             }
-            QuestionChatIntent.ActivateExact -> mutableState.value.key?.let { startExactActivation(it, generation) }
-            QuestionChatIntent.Retry -> mutableState.value.key?.let { key ->
-                if (mutableState.value.knownStarted) startSynchronize(key, generation) else startProbe(key, generation)
-            }
-            is QuestionChatIntent.DraftChanged -> mutableState.value = mutableState.value.copy(
-                draftText = intent.text.take(8_000),
-                actionUnavailable = null
-            )
-            QuestionChatIntent.SendDraft -> mutableState.value.key?.let { key -> startSend(key, generation, mutableState.value.draftText.trim()) }
-            is QuestionChatIntent.SendStarter -> mutableState.value.key?.let { key -> startSend(key, generation, questionChatStarterPrompts.getValue(intent.starter)) }
-            QuestionChatIntent.Stop -> mutableState.value.key?.let { key -> startStop(key, generation) }
-            QuestionChatIntent.QuestionBecameTerminal -> {
+            QuestionChatIntent.ActivateExact -> mutableState.value.key?.let { key ->
+                if (!canWork() || (mutableState.value.knownStarted && !mutableState.value.requiresExplicitStart) ||
+                    mutableState.value.activation == QuestionChatActivationUiState.ActivatingExact) return@let
                 generation += 1
+                restorePendingDraft()
                 cancelActiveWork()
-                mutableState.value = mutableState.value.copy(
-                    pendingSend = null,
-                    pendingStopCommandId = null,
-                    actionUnavailable = null,
-                    session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.TERMINAL)
-                )
+                mutableState.value = mutableState.value.copy(pendingCommand = null)
+                startExactActivation(key, generation)
             }
+            QuestionChatIntent.Retry -> mutableState.value.key?.let { key ->
+                if (!canWork()) return@let
+                if (expireRetryIfNeeded()) return@let
+                val command = mutableState.value.pendingCommand
+                if (command?.phase == QuestionChatCommandPhase.IN_FLIGHT) return@let
+                if (command?.phase == QuestionChatCommandPhase.RETRYABLE &&
+                    mutableState.value.session?.connection == QuestionChatConnectionState.ONLINE) {
+                    dispatchCommand(key, generation, command.withPhase(QuestionChatCommandPhase.IN_FLIGHT))
+                } else {
+                    reconnectCount = 0
+                    if (mutableState.value.requiresExplicitStart) return@let
+                    if (mutableState.value.knownStarted) startSynchronize(key, generation)
+                    else if (bootstrapJob?.isActive != true) startProbe(key, generation)
+                }
+            }
+            QuestionChatIntent.DiscardRetry -> {
+                if (mutableState.value.pendingCommand?.phase != QuestionChatCommandPhase.IN_FLIGHT) discardPendingCommand()
+            }
+            is QuestionChatIntent.DraftChanged -> if (!mutableState.value.terminal) {
+                mutableState.value = mutableState.value.copy(draftText = intent.text.take(maxOf(8_000, mutableState.value.draftText.length)))
+            }
+            QuestionChatIntent.SendDraft -> mutableState.value.key?.let { startSend(it, generation, mutableState.value.draftText.trim()) }
+            is QuestionChatIntent.SendStarter -> mutableState.value.key?.let { startSend(it, generation, questionChatStarterPrompts.getValue(intent.starter)) }
+            QuestionChatIntent.Stop -> mutableState.value.key?.let { startStop(it, generation) }
+            QuestionChatIntent.QuestionBecameTerminal -> becomeTerminal()
         }
     }
 
     override open fun close() = reduce {
         generation += 1
         cancelActiveWork()
+        releasedDrafts.clear()
+        restoredCommandDraft = null
         mutableState.value = QuestionChatOwnerState()
     }
 
     private fun startProbe(key: QuestionChatBindingKey, expectedGeneration: Long) {
+        if (!canWork()) return
+        val attempt = ++bootstrapAttempt
         mutableState.value = mutableState.value.copy(
             activation = QuestionChatActivationUiState.Probing,
             actionUnavailable = null,
             actionMessage = null
         )
-        launchTracked {
+        bootstrapJob = launchTracked {
             try {
                 when (val result = httpClient.probeSnapshot(key.requestId)) {
-                    is QuestionChatProbeResult.NotStarted -> reduceIfCurrent(key, expectedGeneration) {
+                    is QuestionChatProbeResult.NotStarted -> reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
                         mutableState.value = mutableState.value.copy(
                             knownStarted = false,
                             activation = QuestionChatActivationUiState.Idle,
                             session = null
                         )
                     }
-                    is QuestionChatProbeResult.Unavailable -> reduceIfCurrent(key, expectedGeneration) {
+                    is QuestionChatProbeResult.Unavailable -> reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
+                        if (isTerminalError(result.error)) { becomeTerminal(result.error); return@reduceIfCurrentBootstrap }
                         mutableState.value = mutableState.value.copy(
                             knownStarted = false,
                             activation = QuestionChatActivationUiState.Unavailable(result.error),
                             session = null
                         )
                     }
-                    is QuestionChatProbeResult.Ready -> reduceIfCurrent(key, expectedGeneration) {
+                    is QuestionChatProbeResult.Ready -> reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
+                        require(result.snapshot.requestId == key.requestId) { "Wrong Question Chat snapshot" }
                         mutableState.value = mutableState.value.copy(
                             knownStarted = true,
                             activation = QuestionChatActivationUiState.Idle,
@@ -219,10 +290,10 @@ open class QuestionChatOwner(
             } catch (_: CancellationException) {
                 return@launchTracked
             } catch (error: Exception) {
-                (error as? PostboxProtocolMismatchException)?.let { onProtocolMismatch(it.mismatch) }
-                reduceIfCurrent(key, expectedGeneration) {
+                reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
+                    if (error is PostboxProtocolMismatchException) { blockProtocol(error.mismatch); return@reduceIfCurrentBootstrap }
                     mutableState.value = mutableState.value.copy(
-                        activation = QuestionChatActivationUiState.Unavailable(runtimeFailure(error))
+                        activation = QuestionChatActivationUiState.Unavailable(runtimeFailure())
                     )
                 }
             }
@@ -230,24 +301,28 @@ open class QuestionChatOwner(
     }
 
     private fun startExactActivation(key: QuestionChatBindingKey, expectedGeneration: Long) {
+        val attempt = ++bootstrapAttempt
         mutableState.value = mutableState.value.copy(
             activation = QuestionChatActivationUiState.ActivatingExact,
             actionUnavailable = null,
             actionMessage = null
         )
-        launchTracked {
+        bootstrapJob = launchTracked {
             try {
                 when (val result = httpClient.activateExact(key.requestId)) {
-                    is QuestionChatActivationResult.Ready -> reduceIfCurrent(key, expectedGeneration) {
+                    is QuestionChatActivationResult.Ready -> reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
+                        require(result.snapshot.requestId == key.requestId) { "Wrong Question Chat snapshot" }
                         mutableState.value = mutableState.value.copy(
                             knownStarted = true,
+                            requiresExplicitStart = false,
                             activation = QuestionChatActivationUiState.Idle,
                             session = QuestionChatSessionUiState(result.snapshot, QuestionChatConnectionState.SYNCHRONIZING)
                         )
                         scheduleRenderedAssistantMessageParses(key, expectedGeneration, result.snapshot)
                         scheduleSynchronize(key, expectedGeneration)
                     }
-                    is QuestionChatActivationResult.Unavailable -> reduceIfCurrent(key, expectedGeneration) {
+                    is QuestionChatActivationResult.Unavailable -> reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
+                        if (isTerminalError(result.error)) { becomeTerminal(result.error); return@reduceIfCurrentBootstrap }
                         mutableState.value = mutableState.value.copy(
                             activation = QuestionChatActivationUiState.Unavailable(result.error)
                         )
@@ -256,10 +331,10 @@ open class QuestionChatOwner(
             } catch (_: CancellationException) {
                 return@launchTracked
             } catch (error: Exception) {
-                (error as? PostboxProtocolMismatchException)?.let { onProtocolMismatch(it.mismatch) }
-                reduceIfCurrent(key, expectedGeneration) {
+                reduceIfCurrentBootstrap(key, expectedGeneration, attempt) {
+                    if (error is PostboxProtocolMismatchException) { blockProtocol(error.mismatch); return@reduceIfCurrentBootstrap }
                     mutableState.value = mutableState.value.copy(
-                        activation = QuestionChatActivationUiState.Unavailable(runtimeFailure(error))
+                        activation = QuestionChatActivationUiState.Unavailable(runtimeFailure())
                     )
                 }
             }
@@ -273,17 +348,25 @@ open class QuestionChatOwner(
     }
 
     private fun startSynchronize(key: QuestionChatBindingKey, expectedGeneration: Long) {
-        if (!mutableState.value.isForeground) return
+        if (!canWork()) return
+        if (mutableState.value.requiresExplicitStart) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+        healthyStreamJob?.cancel()
+        healthyStreamJob = null
+        synchronizeAttempt += 1 // Invalidate callbacks before cancellation/close.
         synchronizeJob?.cancel()
         synchronizeJob = null
         eventConnection?.close()
         eventConnection = null
-        synchronizeAttempt += 1
         val attemptId = synchronizeAttempt
         mutableState.value = mutableState.value.copy(
             knownStarted = true,
             activation = QuestionChatActivationUiState.Idle,
             actionUnavailable = null,
+            pendingCommand = mutableState.value.pendingCommand?.let {
+                if (it.phase == QuestionChatCommandPhase.IN_FLIGHT) it else it.withPhase(QuestionChatCommandPhase.RESYNCHRONIZING)
+            },
             session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.SYNCHRONIZING)
         )
         val buffered = BufferedSynchronization()
@@ -295,39 +378,71 @@ open class QuestionChatOwner(
         eventConnection = connection
         synchronizeJob = launchTracked {
             try {
-                connection.ready.await()
+                withTimeout(10_000) { connection.ready.await() }
                 if (!isCurrentSynchronizeAttempt(key, expectedGeneration, attemptId)) return@launchTracked
-                when (val result = httpClient.fetchSnapshot(key.requestId)) {
+                when (val result = withTimeout(15_000) { httpClient.fetchSnapshot(key.requestId) }) {
                     is QuestionChatSnapshotResult.Unavailable -> reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) {
-                        handleSnapshotUnavailable(result.error)
+                        handleSnapshotUnavailable(key, expectedGeneration, result.error)
                     }
                     is QuestionChatSnapshotResult.Ready -> reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) {
+                        if (result.snapshot.requestId != key.requestId) {
+                            scheduleReconnect(key, expectedGeneration)
+                            return@reduceIfCurrentSynchronizeAttempt
+                        }
                         val applied = applyBufferedSnapshot(result.snapshot, buffered.events)
+                        buffered.synchronized = true
+                        buffered.events.clear()
                         val synchronizedSession = QuestionChatSessionUiState(
                             snapshot = applied.snapshot,
                             connection = when {
-                                buffered.requiresResync || applied.requiresResync -> QuestionChatConnectionState.SYNCHRONIZING
-                                buffered.streamEnded || buffered.streamFailure != null -> QuestionChatConnectionState.OFFLINE
+                                applied.requiresResync -> QuestionChatConnectionState.SYNCHRONIZING
                                 applied.connection == QuestionChatConnectionState.OFFLINE -> QuestionChatConnectionState.OFFLINE
                                 else -> QuestionChatConnectionState.ONLINE
                             }
                         )
-                        mutableState.value = mutableState.value.copy(session = synchronizedSession)
+                        // delay() is based on uptime; recheck the sleep-aware clock
+                        // before exposing a retry after a long device suspension.
+                        expireRetryIfNeeded()
+                        mutableState.value = mutableState.value.copy(
+                            session = synchronizedSession,
+                            pendingCommand = mutableState.value.pendingCommand?.let {
+                                if (it.phase != QuestionChatCommandPhase.IN_FLIGHT && synchronizedSession.connection == QuestionChatConnectionState.ONLINE)
+                                    it.withPhase(QuestionChatCommandPhase.RETRYABLE) else it
+                            }
+                        )
+                        if (synchronizedSession.connection == QuestionChatConnectionState.ONLINE) {
+                            if (mutableState.value.pendingCommand?.phase == QuestionChatCommandPhase.RETRYABLE)
+                                mutableState.value = mutableState.value.copy(actionMessage = "Command outcome unknown. Retry or Discard.")
+                            healthyStreamJob?.cancel()
+                            healthyStreamJob = launchTracked {
+                                delay(30_000)
+                                reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) {
+                                    if (mutableState.value.session?.connection == QuestionChatConnectionState.ONLINE) reconnectCount = 0
+                                }
+                            }
+                            clearFinishedStop()
+                            clearConfirmedRestoredDraft(applied.snapshot)
+                        }
                         scheduleRenderedAssistantMessageParses(key, expectedGeneration, applied.snapshot)
-                        if (buffered.requiresResync || applied.requiresResync) {
-                            scheduleSynchronize(key, expectedGeneration)
+                        if (applied.requiresResync) {
+                            scheduleReconnect(key, expectedGeneration)
+                        } else if (synchronizedSession.connection == QuestionChatConnectionState.OFFLINE) {
+                            scheduleReconnect(key, expectedGeneration)
                         }
                     }
                 }
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) { scheduleReconnect(key, expectedGeneration) }
             } catch (_: CancellationException) {
                 return@launchTracked
             } catch (error: Exception) {
-                (error as? PostboxProtocolMismatchException)?.let { onProtocolMismatch(it.mismatch) }
                 reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) {
-                    mutableState.value = mutableState.value.copy(
-                        activation = QuestionChatActivationUiState.Unavailable(runtimeFailure(error)),
-                        session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.OFFLINE)
-                    )
+                    if (error is PostboxProtocolMismatchException) { blockProtocol(error.mismatch); return@reduceIfCurrentSynchronizeAttempt }
+                    if (error is QuestionChatUnavailableException) {
+                        handleSnapshotUnavailable(key, expectedGeneration, error.error)
+                        return@reduceIfCurrentSynchronizeAttempt
+                    }
+                    scheduleReconnect(key, expectedGeneration)
                 }
             }
         }
@@ -341,47 +456,29 @@ open class QuestionChatOwner(
         fact: QuestionChatEventTransportFact
     ) {
         if (!isCurrentSynchronizeAttempt(key, expectedGeneration, attemptId)) return
-        val buffering = mutableState.value.session?.connection == QuestionChatConnectionState.SYNCHRONIZING
+        val buffering = !buffered.synchronized
         when (fact) {
             QuestionChatEventTransportFact.Open -> Unit
-            QuestionChatEventTransportFact.EndOfStream -> {
-                if (buffering) {
-                    buffered.streamEnded = true
-                } else {
-                    mutableState.value = mutableState.value.copy(
-                        session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.OFFLINE)
-                    )
-                }
-            }
+            QuestionChatEventTransportFact.EndOfStream -> scheduleReconnect(key, expectedGeneration)
             is QuestionChatEventTransportFact.Failure -> {
-                (fact.throwable as? PostboxProtocolMismatchException)?.let { onProtocolMismatch(it.mismatch) }
-                if (buffering) {
-                    buffered.streamFailure = fact.throwable
-                } else {
-                    mutableState.value = mutableState.value.copy(
-                        session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.OFFLINE)
-                    )
-                }
+                if (fact.throwable is PostboxProtocolMismatchException) {
+                    blockProtocol(fact.throwable.mismatch)
+                } else if (fact.throwable is QuestionChatUnavailableException) {
+                    handleSnapshotUnavailable(key, expectedGeneration, fact.throwable.error)
+                } else scheduleReconnect(key, expectedGeneration)
             }
-            is QuestionChatEventTransportFact.Stale -> {
-                if (buffering) {
-                    buffered.requiresResync = true
-                } else {
-                    mutableState.value = mutableState.value.copy(
-                        session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.SYNCHRONIZING)
-                    )
-                    scheduleSynchronize(key, expectedGeneration)
-                }
-            }
+            is QuestionChatEventTransportFact.Stale -> scheduleReconnect(key, expectedGeneration)
             is QuestionChatEventTransportFact.IncompatibleProtocol -> {
-                onProtocolMismatch(fact.mismatch)
-                eventConnection?.close()
-                eventConnection = null
-                mutableState.value = QuestionChatOwnerState(key = key, isForeground = mutableState.value.isForeground)
+                blockProtocol(fact.mismatch)
             }
             is QuestionChatEventTransportFact.Event -> {
-                if (buffering) {
-                    buffered.events += fact.event
+                if (fact.event.requestId != key.requestId || (fact.event is QuestionChatStreamEvent.Event && fact.event.payload.requestId != key.requestId)) {
+                    scheduleReconnect(key, expectedGeneration)
+                } else if (buffering) {
+                    if (buffered.events.size >= 64) {
+                        buffered.events.clear()
+                        scheduleReconnect(key, expectedGeneration)
+                    } else buffered.events += fact.event
                 } else {
                     applyLiveEvent(key, expectedGeneration, fact.event)
                 }
@@ -389,126 +486,246 @@ open class QuestionChatOwner(
         }
     }
 
-    private fun handleSnapshotUnavailable(error: QuestionChatAvailabilityError) {
+    private fun canWork() = mutableState.value.isForeground && !mutableState.value.terminal
+
+    private fun isTerminalError(error: QuestionChatAvailabilityError) = error.code in setOf(
+        QuestionChatAvailabilityCode.REQUEST_NOT_PENDING, QuestionChatAvailabilityCode.REQUEST_MISSING,
+        QuestionChatAvailabilityCode.WRONG_OWNER
+    )
+
+    private fun becomeTerminal(error: QuestionChatAvailabilityError? = null) {
+        generation += 1
+        cancelActiveWork()
+        mutableState.value = mutableState.value.copy(
+            terminal = true,
+            activation = QuestionChatActivationUiState.Idle,
+            pendingCommand = null,
+            draftText = "",
+            actionUnavailable = error,
+            actionMessage = error?.message,
+            session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.TERMINAL)
+        )
+    }
+
+    private fun blockProtocol(mismatch: ProtocolMismatch) {
+        generation += 1
+        cancelActiveWork()
+        mutableState.value = QuestionChatOwnerState(key = mutableState.value.key, terminal = true,
+            isForeground = mutableState.value.isForeground)
+        onProtocolMismatch(mismatch)
+    }
+
+    private fun handleSnapshotUnavailable(key: QuestionChatBindingKey, expectedGeneration: Long, error: QuestionChatAvailabilityError) {
+        if (isTerminalError(error)) becomeTerminal(error) else {
+            if (error.code == QuestionChatAvailabilityCode.CHAT_NOT_STARTED) {
+                synchronizeAttempt += 1
+                synchronizeJob?.cancel()
+                eventConnection?.close()
+                eventConnection = null
+                discardPendingCommand()
+                mutableState.value = mutableState.value.copy(
+                    requiresExplicitStart = true,
+                    activation = QuestionChatActivationUiState.Unavailable(error),
+                    session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.OFFLINE)
+                )
+                return
+            }
+            mutableState.value = mutableState.value.copy(activation = QuestionChatActivationUiState.Unavailable(error))
+            scheduleReconnect(key, expectedGeneration)
+        }
+    }
+
+    private fun scheduleReconnect(key: QuestionChatBindingKey, expectedGeneration: Long) {
+        if (!isCurrent(key, expectedGeneration) || !canWork() || reconnectJob?.isActive == true) return
+        healthyStreamJob?.cancel()
+        healthyStreamJob = null
+        synchronizeAttempt += 1 // Fence callbacks before closing the old stream or call.
+        synchronizeJob?.cancel()
         eventConnection?.close()
         eventConnection = null
         mutableState.value = mutableState.value.copy(
-            activation = QuestionChatActivationUiState.Unavailable(error),
-            session = mutableState.value.session?.copy(
-                connection = when (error.code) {
-                    QuestionChatAvailabilityCode.REQUEST_NOT_PENDING,
-                    QuestionChatAvailabilityCode.WRONG_OWNER -> QuestionChatConnectionState.TERMINAL
-                    else -> QuestionChatConnectionState.OFFLINE
-                }
-            )
+            session = mutableState.value.session?.copy(connection = QuestionChatConnectionState.OFFLINE),
+            pendingCommand = mutableState.value.pendingCommand?.let {
+                if (it.phase == QuestionChatCommandPhase.RETRYABLE) it.withPhase(QuestionChatCommandPhase.RESYNCHRONIZING) else it
+            }
         )
+        if (reconnectCount >= reconnectDelaysMs.size) return
+        val waitMs = reconnectDelaysMs[reconnectCount++].coerceIn(1, 30_000)
+        reconnectJob = launchTracked {
+            delay(waitMs)
+            reduceIfCurrent(key, expectedGeneration) {
+                reconnectJob = null
+                startSynchronize(key, expectedGeneration)
+            }
+        }
     }
 
     private fun startSend(key: QuestionChatBindingKey, expectedGeneration: Long, message: String) {
         val current = mutableState.value
         val session = current.session ?: return
-        if (message.isBlank() || session.connection != QuestionChatConnectionState.ONLINE || current.pendingSend != null) return
-        val commandId = "android-chat-${commandCounter.incrementAndGet()}"
-        mutableState.value = current.copy(
-            pendingSend = QuestionChatPendingSend(commandId, message),
-            actionUnavailable = null,
-            actionMessage = null
-        )
-        launchTracked {
-            try {
-                when (val response = httpClient.sendMessage(key.requestId, commandId, message)) {
-                    is QuestionChatCommandResult.Accepted -> reduceIfCurrent(key, expectedGeneration) {
-                        mutableState.value = mutableState.value.copy(
-                            draftText = "",
-                            pendingSend = null,
-                            actionUnavailable = null,
-                            actionMessage = null,
-                            composerFocusToken = mutableState.value.composerFocusToken + 1
-                        )
-                    }
-                    is QuestionChatCommandResult.Unavailable -> reduceIfCurrent(key, expectedGeneration) {
-                        mutableState.value = mutableState.value.copy(
-                            pendingSend = null,
-                            actionUnavailable = response.error,
-                            actionMessage = response.error.message,
-                            session = mutableState.value.session?.copy(
-                                connection = when (response.error.code) {
-                                    QuestionChatAvailabilityCode.REQUEST_NOT_PENDING,
-                                    QuestionChatAvailabilityCode.WRONG_OWNER -> QuestionChatConnectionState.TERMINAL
-                                    QuestionChatAvailabilityCode.EXTENSION_OFFLINE -> QuestionChatConnectionState.OFFLINE
-                                    else -> mutableState.value.session?.connection ?: QuestionChatConnectionState.OFFLINE
-                                }
-                            )
-                        )
-                    }
-                }
-            } catch (_: CancellationException) {
-                return@launchTracked
-            } catch (error: Exception) {
-                (error as? PostboxProtocolMismatchException)?.let { onProtocolMismatch(it.mismatch) }
-                reduceIfCurrent(key, expectedGeneration) {
-                    mutableState.value = mutableState.value.copy(
-                        pendingSend = null,
-                        actionUnavailable = null,
-                        actionMessage = error.message ?: "Unable to send message."
-                    )
-                }
-            }
+        if (message.length > 8_000) {
+            mutableState.value = current.copy(actionMessage = "Split this draft into messages of at most 8,000 characters before sending.")
+            return
         }
+        if (!canWork() || message.isBlank() ||
+            session.connection != QuestionChatConnectionState.ONLINE || current.pendingCommand != null ||
+            session.snapshot.state == QuestionChatState.STOPPING) return
+        dispatchCommand(key, expectedGeneration, QuestionChatPendingCommand(newCommandId(), message,
+            firstDispatchMs = monotonicMillis(),
+            kind = if (session.snapshot.state == QuestionChatState.GENERATING) QuestionChatCommandKind.STEER else QuestionChatCommandKind.SEND))
     }
 
     private fun startStop(key: QuestionChatBindingKey, expectedGeneration: Long) {
         val current = mutableState.value
         val session = current.session ?: return
-        if (
-            session.connection != QuestionChatConnectionState.ONLINE ||
-                current.pendingStopCommandId != null ||
-                session.snapshot.state != QuestionChatState.GENERATING
-        ) return
-        val commandId = "android-stop-${commandCounter.incrementAndGet()}"
-        mutableState.value = current.copy(
-            pendingStopCommandId = commandId,
-            actionUnavailable = null,
-            actionMessage = null
-        )
-        launchTracked {
+        if (!canWork() || session.connection != QuestionChatConnectionState.ONLINE ||
+            (current.pendingCommand != null && current.pendingCommand.message == null) ||
+            session.snapshot.state != QuestionChatState.GENERATING) return
+        // Stop of the authoritative turn takes priority over an uncertain Send/Steer.
+        discardPendingCommand()
+        dispatchCommand(key, expectedGeneration, QuestionChatPendingCommand(newCommandId(), null,
+            firstDispatchMs = monotonicMillis(), targetUserMessageCount = userMessageCount(session.snapshot)))
+    }
+
+    private fun dispatchCommand(key: QuestionChatBindingKey, expectedGeneration: Long, command: QuestionChatPendingCommand) {
+        mutableState.value = mutableState.value.copy(pendingCommand = command, actionUnavailable = null, actionMessage = null)
+        scheduleRetryExpiry(key, expectedGeneration, command)
+        commandJob = launchTracked {
             try {
-                when (val response = httpClient.stop(key.requestId, commandId)) {
-                    is QuestionChatCommandResult.Accepted -> reduceIfCurrent(key, expectedGeneration) {
-                        mutableState.value = mutableState.value.copy(
-                            pendingStopCommandId = null,
-                            actionUnavailable = null,
-                            actionMessage = "Stopping Question Chat…"
-                        )
-                    }
-                    is QuestionChatCommandResult.Unavailable -> reduceIfCurrent(key, expectedGeneration) {
-                        mutableState.value = mutableState.value.copy(
-                            pendingStopCommandId = null,
-                            actionUnavailable = response.error,
-                            actionMessage = response.error.message,
-                            session = mutableState.value.session?.copy(
-                                connection = when (response.error.code) {
-                                    QuestionChatAvailabilityCode.REQUEST_NOT_PENDING,
-                                    QuestionChatAvailabilityCode.WRONG_OWNER -> QuestionChatConnectionState.TERMINAL
-                                    QuestionChatAvailabilityCode.EXTENSION_OFFLINE -> QuestionChatConnectionState.OFFLINE
-                                    else -> mutableState.value.session?.connection ?: QuestionChatConnectionState.OFFLINE
-                                }
+                val response = withTimeout(70_000) {
+                    if (command.message == null) httpClient.stop(key.requestId, command.clientCommandId)
+                    else httpClient.sendMessage(key.requestId, command.clientCommandId, command.message)
+                }
+                reduceIfCurrent(key, expectedGeneration) {
+                    if (mutableState.value.pendingCommand !== command) return@reduceIfCurrent
+                    when (response) {
+                        is QuestionChatCommandResult.Accepted -> {
+                            val id = when (val ack = response.response) {
+                                is QuestionChatSendResponse -> ack.clientCommandId
+                                is QuestionChatStopResponse -> ack.clientCommandId
+                                else -> null
+                            }
+                            if (id != command.clientCommandId) {
+                                discardPendingCommand()
+                                mutableState.value = mutableState.value.copy(actionMessage = "Unmatched acknowledgement. Check the synchronized transcript before sending again.")
+                                if (canWork()) startSynchronize(key, expectedGeneration)
+                                return@reduceIfCurrent
+                            }
+                            val mode = (response.response as? QuestionChatSendResponse)?.mode
+                            retryExpiryJob?.cancel()
+                            mutableState.value = mutableState.value.copy(
+                                pendingCommand = null,
+                                lastAcceptedMode = mode,
+                                draftNeedsReview = if (command.message != null && mutableState.value.draftText.trim() == command.message) false else mutableState.value.draftNeedsReview,
+                                draftText = if (mutableState.value.draftText.trim() == command.message) "" else mutableState.value.draftText,
+                                actionMessage = when (mode) {
+                                    QuestionChatSendMode.TURN -> "Turn accepted."
+                                    QuestionChatSendMode.STEER -> "Steer accepted."
+                                    null -> if (command.message == null) "Stop accepted." else "Message accepted."
+                                },
+                                composerFocusToken = mutableState.value.composerFocusToken + 1
                             )
-                        )
+                        }
+                        is QuestionChatCommandResult.Unavailable -> {
+                            if (isTerminalError(response.error)) becomeTerminal(response.error)
+                            else if (response.error.code in setOf(QuestionChatAvailabilityCode.COMMAND_TIMEOUT,
+                                    QuestionChatAvailabilityCode.EXTENSION_OFFLINE)) {
+                                ambiguousCommand(key, expectedGeneration, command)
+                            } else {
+                                discardPendingCommand()
+                                mutableState.value = mutableState.value.copy(
+                                    actionUnavailable = response.error, actionMessage = response.error.message)
+                            }
+                        }
                     }
                 }
-            } catch (_: CancellationException) {
-                return@launchTracked
             } catch (error: Exception) {
-                (error as? PostboxProtocolMismatchException)?.let { onProtocolMismatch(it.mismatch) }
                 reduceIfCurrent(key, expectedGeneration) {
-                    mutableState.value = mutableState.value.copy(
-                        pendingStopCommandId = null,
-                        actionUnavailable = null,
-                        actionMessage = error.message ?: "Unable to stop Question Chat."
-                    )
+                    if (error is PostboxProtocolMismatchException) blockProtocol(error.mismatch)
+                    else if (mutableState.value.pendingCommand === command) ambiguousCommand(key, expectedGeneration, command)
                 }
             }
+        }
+    }
+
+    private fun ambiguousCommand(key: QuestionChatBindingKey, expectedGeneration: Long, command: QuestionChatPendingCommand) {
+        mutableState.value = mutableState.value.copy(
+            pendingCommand = command.withPhase(QuestionChatCommandPhase.RESYNCHRONIZING),
+            // Do not keep a second retry copy in the composer.
+            draftText = if (mutableState.value.draftText.trim() == command.message) "" else mutableState.value.draftText,
+            actionUnavailable = null, actionMessage = AMBIGUOUS_MESSAGE
+        )
+        if (canWork()) startSynchronize(key, expectedGeneration)
+        clearFinishedStop()
+    }
+
+    private fun restorePendingDraft() {
+        val command = mutableState.value.pendingCommand ?: return
+        val text = command.message ?: return
+        val draft = mutableState.value.draftText
+        val restored = when {
+            draft.isBlank() || draft == text -> text
+            draft.endsWith("\n\n$text") -> draft
+            else -> "$draft\n\n$text".take(16_002)
+        }
+        restoredCommandDraft = RestoredCommandDraft(command.clientCommandId, text)
+        mutableState.value = mutableState.value.copy(draftText = restored, draftNeedsReview = true)
+    }
+
+    private fun discardPendingCommand() {
+        restorePendingDraft()
+        // Clear identity before cancellation so the old ACK/failure cannot act on a successor.
+        mutableState.value = mutableState.value.copy(pendingCommand = null, actionMessage = null, actionUnavailable = null)
+        commandJob?.cancel()
+        commandJob = null
+        retryExpiryJob?.cancel()
+        retryExpiryJob = null
+    }
+
+    private fun expireRetryIfNeeded(): Boolean {
+        val command = mutableState.value.pendingCommand ?: return false
+        if (monotonicMillis() - command.firstDispatchMs < QUESTION_CHAT_RETRY_LIFETIME_MS) return false
+        discardPendingCommand()
+        mutableState.value = mutableState.value.copy(actionMessage = "Retry expired. The command may have been sent — check the transcript before sending again.")
+        return true
+    }
+
+    private fun scheduleRetryExpiry(key: QuestionChatBindingKey, expectedGeneration: Long, command: QuestionChatPendingCommand) {
+        retryExpiryJob?.cancel()
+        retryExpiryJob = launchTracked {
+            delay((QUESTION_CHAT_RETRY_LIFETIME_MS - (monotonicMillis() - command.firstDispatchMs)).coerceAtLeast(0))
+            reduceIfCurrent(key, expectedGeneration) {
+                if (mutableState.value.pendingCommand?.clientCommandId == command.clientCommandId) expireRetryIfNeeded()
+            }
+        }
+    }
+
+    private fun userMessageCount(snapshot: QuestionChatSnapshot): Int =
+        snapshot.messages.count { it is QuestionChatMessage.User }
+
+    private fun clearConfirmedRestoredDraft(snapshot: QuestionChatSnapshot) {
+        val restored = restoredCommandDraft ?: return
+        if (snapshot.messages.none { it is QuestionChatMessage.User && it.id == restored.commandId }) return
+        val current = mutableState.value
+        when {
+            current.draftText == restored.text -> mutableState.value = current.copy(draftText = "", draftNeedsReview = false)
+            current.draftText.endsWith("\n\n${restored.text}") -> mutableState.value = current.copy(
+                draftText = current.draftText.removeSuffix("\n\n${restored.text}"), draftNeedsReview = false)
+            // An edited draft still requires the user's review; only remove
+            // text/warning when the exact restored portion is confirmed.
+            else -> Unit
+        }
+        restoredCommandDraft = null
+    }
+
+    private fun clearFinishedStop() {
+        val current = mutableState.value
+        if (current.session?.connection == QuestionChatConnectionState.ONLINE &&
+            current.pendingCommand != null && current.pendingCommand.message == null &&
+            current.pendingCommand.phase != QuestionChatCommandPhase.IN_FLIGHT &&
+            (current.session.snapshot.state !in setOf(QuestionChatState.GENERATING, QuestionChatState.STOPPING) ||
+                current.pendingCommand.targetUserMessageCount?.let { userMessageCount(current.session.snapshot) > it } == true)) {
+            discardPendingCommand()
         }
     }
 
@@ -518,6 +735,7 @@ open class QuestionChatOwner(
         event: QuestionChatStreamEvent
     ) {
         val session = mutableState.value.session ?: return
+        if (event.requestId != key.requestId || (event is QuestionChatStreamEvent.Event && event.payload.requestId != key.requestId)) { scheduleReconnect(key, expectedGeneration); return }
         when (event) {
             is QuestionChatStreamEvent.Transport -> {
                 if (!event.online) {
@@ -528,7 +746,7 @@ open class QuestionChatOwner(
                     mutableState.value = mutableState.value.copy(
                         session = session.copy(connection = QuestionChatConnectionState.SYNCHRONIZING)
                     )
-                    scheduleSynchronize(key, expectedGeneration)
+                    startSynchronize(key, expectedGeneration)
                 }
             }
             is QuestionChatStreamEvent.Event -> {
@@ -537,13 +755,16 @@ open class QuestionChatOwner(
                     mutableState.value = mutableState.value.copy(
                         session = session.copy(connection = QuestionChatConnectionState.SYNCHRONIZING)
                     )
-                    scheduleSynchronize(key, expectedGeneration)
+                    scheduleReconnect(key, expectedGeneration)
                     return
                 }
+                reconnectCount = 0
                 val updatedSnapshot = applyQuestionChatEvent(session.snapshot, event.payload)
                 mutableState.value = mutableState.value.copy(
                     session = session.copy(snapshot = updatedSnapshot)
                 )
+                clearFinishedStop()
+                clearConfirmedRestoredDraft(updatedSnapshot)
                 scheduleRenderedAssistantMessageParses(key, expectedGeneration, updatedSnapshot)
             }
         }
@@ -608,19 +829,25 @@ open class QuestionChatOwner(
         }
     }
 
-    private fun runtimeFailure(error: Exception) = QuestionChatAvailabilityError(
+    private fun runtimeFailure() = QuestionChatAvailabilityError(
         QuestionChatAvailabilityCode.RUNTIME_FAILURE,
-        error.message ?: "Question Chat unavailable."
+        "Question Chat unavailable. Retry to reconnect."
     )
 
     private fun isCurrent(key: QuestionChatBindingKey, expectedGeneration: Long): Boolean =
-        mutableState.value.key == key && generation == expectedGeneration
+        mutableState.value.key == key && generation == expectedGeneration && !mutableState.value.terminal
 
     private fun isCurrentSynchronizeAttempt(
         key: QuestionChatBindingKey,
         expectedGeneration: Long,
         expectedAttemptId: Long
     ): Boolean = isCurrent(key, expectedGeneration) && synchronizeAttempt == expectedAttemptId
+
+    private suspend fun reduceIfCurrentBootstrap(key: QuestionChatBindingKey, expectedGeneration: Long, attempt: Long, mutation: () -> Unit) {
+        reducerLock.withLock {
+            if (isCurrent(key, expectedGeneration) && canWork() && bootstrapAttempt == attempt) mutation()
+        }
+    }
 
     private suspend fun reduceIfCurrent(key: QuestionChatBindingKey, expectedGeneration: Long, mutation: () -> Unit) {
         reducerLock.withLock {
@@ -637,7 +864,7 @@ open class QuestionChatOwner(
         mutation: () -> Unit
     ) {
         reducerLock.withLock {
-            if (isCurrentSynchronizeAttempt(key, expectedGeneration, expectedAttemptId)) {
+            if (canWork() && isCurrentSynchronizeAttempt(key, expectedGeneration, expectedAttemptId)) {
                 mutation()
             }
         }
@@ -664,25 +891,30 @@ open class QuestionChatOwner(
                 }
             }
         }
-        activeJobs += job
+        if (job.isActive) activeJobs += job
         return job
     }
 
-    private fun cancelActiveWork() {
-        activeJobs.forEach { it.cancel() }
-        activeJobs.clear()
+    private fun cancelActiveWork(keepCommand: Boolean = false) {
+        activeJobs.toList().filter { !keepCommand || (it !== commandJob && it !== retryExpiryJob) }.forEach { it.cancel() }
+        if (keepCommand) activeJobs.retainAll(listOfNotNull(commandJob, retryExpiryJob)) else {
+            activeJobs.clear()
+            commandJob = null
+            retryExpiryJob = null
+        }
         synchronizeJob = null
+        bootstrapJob = null
+        reconnectJob = null
+        healthyStreamJob = null
         eventConnection?.close()
         eventConnection = null
-        mutableIdle.value = true
+        mutableIdle.value = activeJobs.isEmpty()
     }
 }
 
 private data class BufferedSynchronization(
     val events: MutableList<QuestionChatStreamEvent> = mutableListOf(),
-    var requiresResync: Boolean = false,
-    var streamEnded: Boolean = false,
-    var streamFailure: Throwable? = null
+    var synchronized: Boolean = false
 )
 
 private data class BufferedSnapshotApplication(
@@ -690,6 +922,8 @@ private data class BufferedSnapshotApplication(
     val connection: QuestionChatConnectionState,
     val requiresResync: Boolean
 )
+
+private const val AMBIGUOUS_MESSAGE = "Command outcome unknown. After synchronization, Retry explicitly or Discard and check the transcript."
 
 private const val QUESTION_CHAT_MESSAGE_MAX = 100
 private const val QUESTION_CHAT_ASSISTANT_TEXT_MAX = 32_000
@@ -742,9 +976,4 @@ internal fun applyQuestionChatEvent(snapshot: QuestionChatSnapshot, event: Quest
         tools = tools.takeLast(QUESTION_CHAT_TOOL_ACTIVITY_MAX),
         sequence = event.sequence
     )
-}
-
-private fun sequenceOf(event: QuestionChatStreamEvent): Int = when (event) {
-    is QuestionChatStreamEvent.Transport -> Int.MIN_VALUE
-    is QuestionChatStreamEvent.Event -> event.payload.sequence
 }

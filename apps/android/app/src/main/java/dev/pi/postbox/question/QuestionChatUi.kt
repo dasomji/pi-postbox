@@ -85,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.pi.postbox.questionchat.QuestionChatActivationUiState
 import dev.pi.postbox.questionchat.QuestionChatAvailabilityError
+import dev.pi.postbox.questionchat.QuestionChatCommandPhase
 import dev.pi.postbox.questionchat.QuestionChatConnectionState
 import dev.pi.postbox.questionchat.QuestionChatMessage
 import dev.pi.postbox.questionchat.QuestionChatRenderedAssistantMessage
@@ -189,7 +190,9 @@ internal fun QuestionChatPanel(
     onStop: () -> Unit,
     onReviewSuggestion: (String) -> Unit,
     modifier: Modifier = Modifier,
-    forceKeyboardVisibleToken: Int = 0
+    forceKeyboardVisibleToken: Int = 0,
+    onDiscard: () -> Unit = {},
+    onStart: () -> Unit = {}
 ) {
     val owner = workflow.owner
     val session = owner.session
@@ -223,9 +226,9 @@ internal fun QuestionChatPanel(
     }
     val canInteract = session?.connection == QuestionChatConnectionState.ONLINE
     val canSend =
-        canInteract && owner.pendingSend == null && owner.draftText.isNotBlank() && snapshot?.state != QuestionChatState.STOPPING
+        canInteract && owner.pendingCommand == null && owner.draftText.isNotBlank() && snapshot?.state != QuestionChatState.STOPPING
     val showStop =
-        snapshot?.state == QuestionChatState.GENERATING || snapshot?.state == QuestionChatState.STOPPING || owner.pendingStopCommandId != null
+        snapshot?.state == QuestionChatState.GENERATING || snapshot?.state == QuestionChatState.STOPPING || (owner.pendingCommand != null && owner.pendingCommand.message == null)
     val showStarters = snapshot?.messages?.isEmpty() != false
 
     LaunchedEffect(workflow.key, snapshot?.sequence, snapshot?.messages?.size, snapshot?.tools?.size, showStarters) {
@@ -256,6 +259,8 @@ internal fun QuestionChatPanel(
                         historyState = historyState,
                         focusRequester = focusRequester,
                         onRetry = onRetry,
+                        onDiscard = onDiscard,
+                        onStart = onStart,
                         onDraftChanged = onDraftChanged,
                         onSendDraft = onSendDraft,
                         onSendStarter = onSendStarter,
@@ -268,7 +273,8 @@ internal fun QuestionChatPanel(
                 owner.activation is QuestionChatActivationUiState.Unavailable -> {
                     QuestionChatUnavailableWorkspace(
                         error = (owner.activation as QuestionChatActivationUiState.Unavailable).error,
-                        onRetry = onRetry
+                        onRetry = if (owner.requiresExplicitStart) onStart else onRetry,
+                        actionLabel = if (owner.requiresExplicitStart) "Start Chat" else "Retry"
                     )
                 }
                 owner.activation == QuestionChatActivationUiState.Probing -> {
@@ -354,6 +360,8 @@ private fun QuestionChatSessionWorkspace(
     historyState: LazyListState,
     focusRequester: FocusRequester,
     onRetry: () -> Unit,
+    onDiscard: () -> Unit,
+    onStart: () -> Unit,
     onDraftChanged: (String) -> Unit,
     onSendDraft: () -> Unit,
     onSendStarter: (QuestionChatStarter) -> Unit,
@@ -362,19 +370,22 @@ private fun QuestionChatSessionWorkspace(
     onLinkClick: (String) -> Unit,
     onCopyCode: (String) -> Unit
 ) {
+    val primaryIsStop = showStop && owner.draftText.isBlank()
+    val stopEnabled = canInteract && snapshot.state == QuestionChatState.GENERATING &&
+        (owner.pendingCommand == null || owner.pendingCommand.message != null)
     val composerActionLabel = when {
-        showStop -> "Stop"
+        primaryIsStop -> "Stop"
         snapshot.state == QuestionChatState.GENERATING -> "Steer"
         else -> "Send"
     }
-    val composerActionEnabled = if (showStop) {
-        canInteract && owner.pendingStopCommandId == null && snapshot.state == QuestionChatState.GENERATING
+    val composerActionEnabled = if (primaryIsStop) {
+        stopEnabled
     } else {
         canSend
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        QuestionChatConnectionStatus(connection = connection, onRetry = onRetry)
+        QuestionChatConnectionStatus(connection = connection, onRetry = onRetry, showRetry = !owner.requiresExplicitStart)
         LazyColumn(
             state = historyState,
             modifier = Modifier
@@ -410,7 +421,7 @@ private fun QuestionChatSessionWorkspace(
             }
         }
         if (showStarters) {
-            StarterButtons(enabled = canInteract, onSendStarter = onSendStarter)
+            StarterButtons(enabled = canInteract && owner.pendingCommand == null, onSendStarter = onSendStarter)
         }
         Column(
             modifier = Modifier
@@ -426,6 +437,26 @@ private fun QuestionChatSessionWorkspace(
                     fontSize = 12.sp,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
                 )
+            }
+            if (owner.draftNeedsReview) {
+                Text("This message may have been sent — check the transcript before sending again.",
+                    fontSize = 12.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            if (owner.requiresExplicitStart) {
+                OutlinedButton(onClick = onStart, modifier = Modifier.heightIn(min = 48.dp)) { Text("Start Chat") }
+            }
+            owner.pendingCommand?.takeIf { it.phase != QuestionChatCommandPhase.IN_FLIGHT }?.let { command ->
+                Text("Unconfirmed ${command.kind.name.lowercase()} command", fontSize = 12.sp)
+                command.message?.let { text ->
+                    SelectionContainer { Text(text, maxLines = 4, overflow = TextOverflow.Ellipsis, fontSize = 12.sp) }
+                }
+                Row {
+                    TextButton(onClick = onRetry, enabled = canInteract && command.phase == QuestionChatCommandPhase.RETRYABLE,
+                        modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Retry ${command.kind.name.lowercase().replaceFirstChar { it.uppercase() }}")
+                    }
+                    TextButton(onClick = onDiscard, modifier = Modifier.heightIn(min = 48.dp)) { Text("Discard") }
+                }
             }
             Row(
                 modifier = Modifier
@@ -444,7 +475,7 @@ private fun QuestionChatSessionWorkspace(
                     minLines = 2,
                     maxLines = 4,
                     enabled = canInteract,
-                    placeholder = { Text("Ask about this decision…") },
+                    placeholder = { Text(if (snapshot.state == QuestionChatState.GENERATING) "Steer this turn…" else "Ask about this decision…") },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = PostalColors.border,
                         unfocusedBorderColor = PostalColors.border,
@@ -459,11 +490,15 @@ private fun QuestionChatSessionWorkspace(
                         disabledTextColor = PostalColors.muted
                     )
                 )
+                if (showStop && !primaryIsStop) {
+                    QuestionChatComposerActionBubble(label = "Stop", enabled = stopEnabled, showStop = true, onClick = onStop,
+                        actionTestTag = "questionChatStopButton")
+                }
                 QuestionChatComposerActionBubble(
                     label = composerActionLabel,
                     enabled = composerActionEnabled,
-                    showStop = showStop,
-                    onClick = if (showStop) onStop else onSendDraft
+                    showStop = primaryIsStop,
+                    onClick = if (primaryIsStop) onStop else onSendDraft
                 )
             }
         }
@@ -475,7 +510,8 @@ private fun QuestionChatComposerActionBubble(
     label: String,
     enabled: Boolean,
     showStop: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    actionTestTag: String = QUESTION_CHAT_SEND_BUTTON_TEST_TAG
 ) {
     val colors = if (showStop) {
         ButtonDefaults.buttonColors(
@@ -500,7 +536,7 @@ private fun QuestionChatComposerActionBubble(
         colors = colors,
         modifier = Modifier
             .size(52.dp)
-            .testTag(QUESTION_CHAT_SEND_BUTTON_TEST_TAG)
+            .testTag(actionTestTag)
             .semantics { contentDescription = label }
     ) {
         Icon(
@@ -515,7 +551,8 @@ private fun QuestionChatComposerActionBubble(
 @Composable
 private fun QuestionChatConnectionStatus(
     connection: QuestionChatConnectionState,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    showRetry: Boolean = true
 ) {
     val label = when (connection) {
         QuestionChatConnectionState.OFFLINE -> "Chat offline · showing last synchronized messages"
@@ -536,7 +573,7 @@ private fun QuestionChatConnectionStatus(
                 .weight(1f)
                 .semantics { liveRegion = LiveRegionMode.Polite }
         )
-        if (connection != QuestionChatConnectionState.TERMINAL) {
+        if (showRetry && connection != QuestionChatConnectionState.TERMINAL) {
             Spacer(modifier = Modifier.width(8.dp))
             TextButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("Retry")
@@ -565,7 +602,8 @@ private fun QuestionChatActivationWorkspace(message: String) {
 @Composable
 private fun QuestionChatUnavailableWorkspace(
     error: QuestionChatAvailabilityError,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    actionLabel: String = "Retry"
 ) {
     Column(
         modifier = Modifier
@@ -579,7 +617,7 @@ private fun QuestionChatUnavailableWorkspace(
             color = PostalColors.dangerForeground
         )
         OutlinedButton(onClick = onRetry, modifier = Modifier.heightIn(min = 48.dp)) {
-            Text("Retry")
+            Text(actionLabel)
         }
     }
 }

@@ -50,6 +50,7 @@ import {
 import {
   FileQuestionChatRecoveryStore,
   type QuestionChatRecoveryManifest,
+  type QuestionChatRecoveryCommand,
   type QuestionChatRecoveryStore
 } from "./questionChatRecoveryStore.js";
 
@@ -135,6 +136,7 @@ export class QuestionChatRuntimeError extends Error {
       | "request_not_pending"
       | "chat_not_started"
       | "duplicate_command"
+      | "invalid_command"
       | "rate_limited"
     >,
     message: string
@@ -142,6 +144,10 @@ export class QuestionChatRuntimeError extends Error {
     super(message);
     this.name = "QuestionChatRuntimeError";
   }
+}
+
+class QuestionChatPreflightRejectedError extends QuestionChatRuntimeError {
+  constructor() { super("runtime_failure", "Pi rejected the Question Chat turn before acceptance."); }
 }
 
 export class PiQuestionChatRuntimeAdapter {
@@ -291,7 +297,7 @@ export class PiQuestionChatRuntimeAdapter {
         session,
         prepared.sessionManager,
         manifest.chatBoundaryId,
-        (sequence) => this.recoveryStore.write({ ...manifest, sequence }),
+        (sequence, commands) => this.recoveryStore.write({ ...manifest, sequence, commands }),
         () => this.recoveryStore.remove(requestId)
       );
     } catch (error) {
@@ -303,7 +309,7 @@ export class PiQuestionChatRuntimeAdapter {
         }
       }
       try {
-        this.recoveryStore.remove(requestId);
+        if (runtimeDir) this.recoveryStore.remove(requestId);
       } catch {
         // Never follow an unsafe path while handling the original failure.
       }
@@ -390,8 +396,9 @@ export class PiQuestionChatRuntimeAdapter {
         session,
         sessionManager,
         manifest.chatBoundaryId,
-        (sequence) => this.recoveryStore.write({ ...durableManifest, sequence }),
-        () => this.recoveryStore.remove(requestId)
+        (sequence, commands) => this.recoveryStore.write({ ...durableManifest, sequence, commands }),
+        () => this.recoveryStore.remove(requestId),
+        durableManifest.commands
       );
     } catch (error) {
       if (session) {
@@ -429,15 +436,19 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
   private sdkActive = false;
   private readonly forkOutcomes = new Map<string, "final" | "stopped" | "interrupted">();
   private readonly liveToolActivities = new Map<string, QuestionChatToolActivity>();
+  private commandReceipts: QuestionChatRecoveryCommand[];
+  private readonly acceptedInMemory = new Set<string>();
 
   constructor(
     private readonly initialSnapshot: QuestionChatSnapshot,
     private readonly session: SessionLifecycle,
     private readonly sessionManager: SessionManager,
     private readonly chatBoundaryId: string | null,
-    private readonly persistSequence: (sequence: number) => void,
-    private readonly deleteRecovery: () => void
+    private readonly persistSequence: (sequence: number, commands: QuestionChatRecoveryCommand[]) => void,
+    private readonly deleteRecovery: () => void,
+    recoveredCommands: QuestionChatRecoveryCommand[] = []
   ) {
+    this.commandReceipts = recoveredCommands.filter((command) => command.expiresAt > Date.now());
     this.sequence = initialSnapshot.sequence;
     this.unsubscribeSession = this.session.subscribe?.((event) => this.onSessionEvent(event));
   }
@@ -466,6 +477,8 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
 
   async send(command: QuestionChatSendPayload): Promise<QuestionChatSendResponse> {
     const input = QuestionChatSendPayloadSchema.parse(command);
+    const replay = this.replayDurableCommand("send", input);
+    if (replay) return { status: "accepted", clientCommandId: input.clientCommandId, mode: replay.mode };
     if (this.terminated) throw new QuestionChatRuntimeError("runtime_failure", "Question Chat has terminated.");
     if (this.turnStarting || this.state === "stopping" || this.state === "stopped" || this.state === "interrupted") {
       throw new QuestionChatRuntimeError("runtime_busy", "Question Chat is not ready for another message.");
@@ -482,12 +495,16 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
       text: input.message,
       status: "final"
     };
+    // Write ahead of SDK execution. A crash before recording acceptance must
+    // produce uncertainty on replay, never a second model invocation.
+    const receipt = this.beginDurableCommand("send", input, mode);
     this.turnStarting = true;
     const turn = this.startTurn(input.message, mode === "steer" ? "steer" : undefined);
     try {
       await turn.accepted;
     } catch (error) {
       void turn.completion.catch(() => undefined);
+      if (error instanceof QuestionChatPreflightRejectedError) this.rejectDurableCommand(receipt);
       throw error;
     } finally {
       this.turnStarting = false;
@@ -501,6 +518,7 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
       );
     }
 
+    this.acceptDurableCommand(receipt);
     this.transientMessages.push({
       message: userMessage,
       forkOccurrencesAtCreation: countMatchingMessages(this.finalizedMessagesFromFork(), userMessage)
@@ -529,6 +547,8 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
 
   async stop(command: QuestionChatStopPayload): Promise<QuestionChatStopResponse> {
     const input = QuestionChatStopPayloadSchema.parse(command);
+    const replay = this.replayDurableCommand("stop", input);
+    if (replay) return { status: "accepted", clientCommandId: input.clientCommandId };
     if (this.terminated) throw new QuestionChatRuntimeError("runtime_failure", "Question Chat has terminated.");
     if (this.turnStarting || this.state === "stopping") {
       throw new QuestionChatRuntimeError("runtime_busy", "Question Chat is already starting or stopping a response.");
@@ -536,17 +556,78 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
     if (this.state !== "generating" || (!this.sdkActive && !this.session.isStreaming)) {
       throw new QuestionChatRuntimeError("runtime_busy", "Question Chat has no active response to stop.");
     }
+    const receipt = this.beginDurableCommand("stop", input);
     this.stopRequested = true;
     this.stopOutcomeEmitted = false;
     this.emit({ type: "lifecycle", state: "stopping" });
     try {
       await this.session.abort();
     } catch (error) {
+      this.rejectDurableCommand(receipt);
       this.stopRequested = false;
       this.emit({ type: "lifecycle", state: "generating" });
       throw error;
     }
+    if (!this.terminated) this.acceptDurableCommand(receipt);
     return { status: "accepted", clientCommandId: input.clientCommandId };
+  }
+
+  private replayDurableCommand(kind: "send" | "stop", input: { clientCommandId: string }): QuestionChatRecoveryCommand | undefined {
+    this.pruneDurableCommands();
+    const hash = createHash("sha256").update(input.clientCommandId).digest("hex");
+    const retained = this.commandReceipts.find((command) => command.commandHash === hash);
+    if (!retained) return undefined;
+    if (retained.kind !== kind || retained.fingerprint !== runtimeCommandFingerprint(kind, input)) {
+      throw new QuestionChatRuntimeError("duplicate_command", "This command ID was already used for different Question Chat input.");
+    }
+    if (retained.state !== "accepted" && !this.acceptedInMemory.has(retained.commandHash)) {
+      throw new QuestionChatRuntimeError("invalid_command", "This command may have been sent before runtime reload. Check the transcript before sending again.");
+    }
+    return retained;
+  }
+
+  private beginDurableCommand(kind: "send" | "stop", input: { clientCommandId: string }, mode?: "turn" | "steer"): QuestionChatRecoveryCommand {
+    this.pruneDurableCommands();
+    // Never evict unexpired execution receipts to make space: forgetting one
+    // would allow an accepted command to execute twice after reload.
+    if (this.commandReceipts.length >= 256) throw runtimeCommandCapacityError();
+    const receipt: QuestionChatRecoveryCommand = {
+      commandHash: createHash("sha256").update(input.clientCommandId).digest("hex"),
+      fingerprint: runtimeCommandFingerprint(kind, input), kind, state: "pending",
+      ...(mode ? { mode } : {}), expiresAt: Date.now() + 5 * 60_000
+    };
+    this.commandReceipts.push(receipt);
+    this.persistSequence(this.sequence, this.commandReceipts);
+    return receipt;
+  }
+
+  private acceptDurableCommand(receipt: QuestionChatRecoveryCommand): void {
+    receipt.state = "accepted";
+    receipt.expiresAt = Date.now() + 5 * 60_000;
+    this.acceptedInMemory.add(receipt.commandHash);
+    try {
+      this.persistSequence(this.sequence, this.commandReceipts);
+    } catch {
+      // Execution is accepted even if its outcome metadata could not be saved.
+      // Keep the durable write-ahead disposition uncertain; subsequent event
+      // sequence writes must not retry the failed accepted-outcome mutation.
+      receipt.state = "pending";
+      console.warn("[pi-postbox] Could not persist Question Chat acceptance; recovery will require transcript review.");
+    }
+  }
+
+  private rejectDurableCommand(receipt: QuestionChatRecoveryCommand): void {
+    this.commandReceipts = this.commandReceipts.filter((command) => command !== receipt);
+    this.acceptedInMemory.delete(receipt.commandHash);
+    if (this.terminated) return;
+    try { this.persistSequence(this.sequence, this.commandReceipts); }
+    catch { console.warn("[pi-postbox] Could not persist Question Chat rejection; recovery will require transcript review."); }
+  }
+
+  private pruneDurableCommands(): void {
+    this.commandReceipts = this.commandReceipts.filter((command) => command.expiresAt > Date.now());
+    const retained = new Set(this.commandReceipts.map((command) => command.commandHash));
+    for (const hash of this.acceptedInMemory) if (!retained.has(hash)) this.acceptedInMemory.delete(hash);
   }
 
   subscribe(listener: (event: QuestionChatEvent) => void): () => void {
@@ -573,7 +654,7 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
         if (notified) return;
         notified = true;
         if (disposition === "started" || disposition === "queued") accept();
-        else reject(new QuestionChatRuntimeError("runtime_failure", "Pi rejected the Question Chat turn before acceptance."));
+        else reject(new QuestionChatPreflightRejectedError());
       }
     });
     void completion.then(
@@ -749,7 +830,7 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
   private emit(event: RuntimeEventInput): void {
     if (this.terminated) return;
     const sequence = this.sequence + 1;
-    this.persistSequence(sequence);
+    this.persistSequence(sequence, this.commandReceipts);
     this.sequence = sequence;
     const normalized = QuestionChatEventSchema.parse({
       ...event,
@@ -1126,10 +1207,19 @@ export class QuestionChatRuntimeRegistry {
       expiresAt: Number.POSITIVE_INFINITY
     };
     commands.set(commandId, retained);
-    void result.finally(() => {
+    const settle = () => {
       retained.settled = true;
       retained.expiresAt = Date.now() + 5 * 60_000;
-    }).catch(() => undefined);
+    };
+    void result.then(settle, (error: unknown) => {
+      // These errors reject before acceptance. Keep ambiguous runtime_failure
+      // outcomes: rerunning accepted runtime work could duplicate a turn.
+      if (error instanceof QuestionChatRuntimeError && [
+        "runtime_busy", "rate_limited", "extension_offline", "command_timeout", "chat_not_started"
+      ].includes(error.code)) {
+        if (commands.get(commandId) === retained) commands.delete(commandId);
+      } else settle();
+    });
   }
 
   private pruneCommandOutcomes(): void {

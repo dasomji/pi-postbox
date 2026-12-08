@@ -11,6 +11,8 @@ object QuestionChatTransportLimits {
     const val SSE_DATA_LINE_COUNT_MAX = 64
 }
 
+class QuestionChatUnavailableException(val error: QuestionChatAvailabilityError) : IOException("Question Chat unavailable")
+
 class QuestionChatTransportException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 enum class QuestionChatAvailabilityCode {

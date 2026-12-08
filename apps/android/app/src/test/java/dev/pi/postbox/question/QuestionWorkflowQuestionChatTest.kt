@@ -51,7 +51,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val viewModel = startedViewModel(
             client = RecordingWorkflowQuestionChatClient(questionWorkflowState()),
@@ -78,7 +78,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val viewModel = startedViewModel(
             client = RecordingWorkflowQuestionChatClient(questionWorkflowState()),
@@ -110,7 +110,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
         val viewModel = startedViewModel(
@@ -140,7 +140,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
         val viewModel = startedViewModel(
@@ -269,6 +269,43 @@ class QuestionWorkflowQuestionChatTest {
         )
     }
 
+    @Test
+    fun ambiguousChatNeverWritesToDurableAnswerDraftStoreAcrossPauseResumeAndDisposal() = runTest {
+        var writes = 0
+        val store = object : QuestionDraftStore by NoopQuestionDraftStore {
+            override suspend fun save(key: QuestionDraftKey, draft: QuestionAnswerDraft): QuestionDraftStoreResult<Unit> {
+                writes++
+                return QuestionDraftStoreResult.Success(Unit)
+            }
+        }
+        val snapshot = readyChatSnapshot()
+        val chatClient = object : QuestionChatHttpClient by FakeWorkflowQuestionChatHttpClient(QuestionChatProbeResult.Ready(snapshot), snapshot = snapshot) {
+            override suspend fun sendMessage(requestId: String, clientCommandId: String, message: String): QuestionChatCommandResult<QuestionChatSendResponse> {
+                throw IOException("lost ACK")
+            }
+        }
+        val owner = QuestionChatOwner(chatClient, FakeWorkflowQuestionChatEventTransport().apply { openReady.complete(Unit) }, backgroundScope, monotonicMillis = { testScheduler.currentTime })
+        val stateStream = FakeWorkflowStateStream()
+        val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
+        val workflow = QuestionWorkflowViewModel(VERIFIED_BASE_URL, client, stateStream, backgroundScope,
+            draftStore = store, questionChatOwner = owner)
+        workflow.start()
+        stateStream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        advanceUntilIdle()
+        owner.dispatch(QuestionChatIntent.DraftChanged("private Chat retry canary"))
+        owner.dispatch(QuestionChatIntent.SendDraft)
+        advanceUntilIdle()
+        assertTrue(owner.state.value.pendingCommand != null)
+        assertFalse(owner.state.value.pendingCommand.toString().contains("canary"))
+        workflow.close()
+        workflow.start()
+        stateStream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        advanceUntilIdle()
+        workflow.dispose()
+        assertEquals(0, writes)
+        assertEquals(null, owner.state.value.pendingCommand)
+    }
+
     private suspend fun kotlinx.coroutines.test.TestScope.startedViewModel(
         client: RecordingWorkflowQuestionChatClient,
         stateStream: FakeWorkflowStateStream,
@@ -353,7 +390,7 @@ private class RecordingQuestionChatOwner(
     httpClient = httpClient,
     eventTransport = eventTransport,
     scope = scope
-) {
+, monotonicMillis = { 0L }) {
     val operations = mutableListOf<RecordedQuestionChatOwnerOperation>()
 
     override fun dispatch(intent: QuestionChatIntent) {
