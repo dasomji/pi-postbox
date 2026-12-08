@@ -1072,6 +1072,22 @@ describe("Pi Question Chat runtime adapter", () => {
     await expect(Promise.all(pending)).resolves.toHaveLength(256);
   });
 
+  it("retries a transient pre-acceptance runtime_busy result with the same ID", async () => {
+    const runtime = {
+      snapshot: { requestId: "ask-transient", state: "ready", forkKind: "fresh", model: { id: "test", source: "postbox-settings" }, sequence: 0, messages: [] },
+      send: vi.fn().mockRejectedValueOnce(new QuestionChatRuntimeError("runtime_busy", "Turn still starting"))
+        .mockResolvedValue({ status: "accepted", clientCommandId: "same-id", mode: "steer" }),
+      subscribe: vi.fn(() => () => undefined), terminate: vi.fn(async () => undefined)
+    };
+    const registry = new QuestionChatRuntimeRegistry({ create: vi.fn(async () => runtime) } as any);
+    await registry.activate({ requestId: "ask-transient", ownerSessionId: "owner", source: freshSource("/repo") });
+    const command = { clientCommandId: "same-id", message: "Steer once" };
+    await expect(registry.send("ask-transient", "owner", command)).rejects.toMatchObject({ code: "runtime_busy" });
+    await expect(registry.send("ask-transient", "owner", command)).resolves.toMatchObject({ status: "accepted", mode: "steer" });
+    await expect(registry.send("ask-transient", "owner", command)).resolves.toMatchObject({ status: "accepted" });
+    expect(runtime.send).toHaveBeenCalledTimes(2);
+  });
+
   it("retains failed command outcomes and rejects conflicting stable command reuse", async () => {
     const failure = new QuestionChatRuntimeError("runtime_failure", "Failed after the runtime accepted work.");
     const runtime = {

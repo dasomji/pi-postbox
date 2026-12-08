@@ -151,6 +151,15 @@ class QuestionChatTransportTest {
     }
 
     @Test
+    fun omittedAndFutureAckModesRemainAcceptedWithoutInventingAMode() = runTest {
+        for (extra in listOf("", ",\"mode\":\"future-mode\"")) {
+            server.enqueue(jsonResponse("""{"status":"accepted","clientCommandId":"same-id"$extra}"""))
+            val response = OkHttpQuestionChatHttpClient(server.url("/").toString()).sendMessage("ask-1", "same-id", "message")
+            assertEquals(QuestionChatCommandResult.Accepted(QuestionChatSendResponse("same-id", null)), response)
+        }
+    }
+
+    @Test
     fun fetchSnapshotReturnsTypedUnavailableResult() = runTest {
         server.enqueue(
             MockResponse()

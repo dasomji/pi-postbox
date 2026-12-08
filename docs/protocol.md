@@ -70,6 +70,16 @@ The browser activates a fresh session with `POST /api/requests/:requestId/chat`.
 
 Messages use `POST /api/requests/:requestId/chat/messages` with `{ "clientCommandId": "...", "message": "..." }`; Stop uses `POST /api/requests/:requestId/chat/stop` with the same bounded `clientCommandId` shape. The id makes retries idempotent. An accepted send returns `mode: "turn" | "steer"`; commands are rejected while the extension is offline rather than queued. This is a coordinated pre-release wire rename: server, extension, and browser ship together, and the former mode term is not accepted.
 
+Command deduplication retains in-flight work and bounded settled outcomes in RAM
+(default five-minute lifetime). The relay releases transient failures such as
+`command_timeout` or `extension_offline`, so explicit same-ID retries can query the
+extension again. The extension deduplicates still-running/accepted work, releases
+known pre-acceptance failures such as `runtime_busy`, and retains ambiguous runtime
+failures that may have started work. Clients must bound their retry window below
+the retention lifetime; Android expires its slot four minutes after first dispatch.
+An accepted ACK may omit `mode` for older extension peers; clients must treat it as
+accepted with unknown mode rather than retrying it indefinitely.
+
 Every correlated server-to-extension request/response command has a relay `requestId`; one-way notifications such as `chat.cleanup` do not require one. The extension response must carry that matching correlation id, and Question Chat payloads also carry the owning Postbox Question id. The principal command/result pairs are:
 
 | Server command | Extension result |

@@ -24,7 +24,7 @@ class QuestionChatRecoveryTest {
         f.client.send = { id, _ -> ack.await(); accepted(id, QuestionChatSendMode.STEER) }
         f.start()
         f.owner.dispatch(QuestionChatIntent.DraftChanged("steer"))
-        repeat(3) { f.owner.dispatch(QuestionChatIntent.SendDraft); f.owner.dispatch(QuestionChatIntent.Stop) }
+        repeat(3) { f.owner.dispatch(QuestionChatIntent.SendDraft) }
         assertEquals(1, f.client.sends.size)
         assertTrue(f.client.stops.isEmpty())
         f.transport.event(QuestionChatEvent.Lifecycle("ask", 1, QuestionChatState.READY))
@@ -98,15 +98,15 @@ class QuestionChatRecoveryTest {
         f.client.stop = { throw IOException("lost ack") }
         f.owner.dispatch(QuestionChatIntent.Stop)
         assertEquals(QuestionChatCommandPhase.RETRYABLE, f.owner.state.value.pendingCommand?.phase)
-        f.transport.event(QuestionChatEvent.Lifecycle("ask", 1, QuestionChatState.READY))
         f.client.stop = { id -> QuestionChatCommandResult.Accepted(QuestionChatStopResponse(id)) }
         f.owner.dispatch(QuestionChatIntent.Retry)
         assertEquals(2, f.client.stops.size)
         assertEquals(f.client.stops[0], f.client.stops[1])
+        f.transport.event(QuestionChatEvent.Lifecycle("ask", 1, QuestionChatState.READY))
         assertEquals(QuestionChatState.READY, f.owner.state.value.session?.snapshot?.state)
     }
 
-    @Test fun finiteRejectionReleasesOperationAndMismatchedAckDoesNot() = runTest {
+    @Test fun finiteRejectionAndMismatchedAckRestoreTextAndReleaseOperation() = runTest {
         val f = Fixture(this)
         f.start()
         f.client.send = { _, _ -> QuestionChatCommandResult.Unavailable(QuestionChatAvailabilityError(QuestionChatAvailabilityCode.RATE_LIMITED, "slow down")) }
@@ -114,34 +114,43 @@ class QuestionChatRecoveryTest {
         assertNull(f.owner.state.value.pendingCommand)
         f.client.send = { _, _ -> accepted("unrelated-id") }
         f.owner.dispatch(QuestionChatIntent.SendStarter(QuestionChatStarter.ELABORATE))
-        assertEquals(QuestionChatCommandPhase.RETRYABLE, f.owner.state.value.pendingCommand?.phase)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertTrue(f.owner.state.value.draftNeedsReview)
     }
 
-    @Test fun eofAndFailureReconnectWithBoundedBackoffAndOnlyOneStream() = runTest {
+    @Test fun successfulIdleResyncResetsBackoffForEveryLaterEof() = runTest {
         val f = Fixture(this)
         f.start()
+        repeat(8) { index ->
+            f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+            advanceTimeBy(499); runCurrent()
+            assertEquals(index + 1, f.transport.connections.size)
+            advanceTimeBy(1); runCurrent()
+            assertEquals(index + 2, f.transport.connections.size)
+            assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
+        }
+        assertEquals(1, f.transport.maxActive)
+    }
+
+    @Test fun consecutiveFailedResyncsExhaustBoundedRetryBudget() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.fetch = { throw IOException("offline") }
         f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
-        assertEquals(QuestionChatConnectionState.OFFLINE, f.owner.state.value.session?.connection)
-        advanceTimeBy(499); runCurrent()
-        assertEquals(1, f.transport.connections.size)
-        advanceTimeBy(1); runCurrent()
+        advanceTimeBy(500); runCurrent()
         assertEquals(2, f.transport.connections.size)
-        assertEquals(2, f.client.fetches)
-        f.transport.fact(QuestionChatEventTransportFact.Failure(IOException()))
-        advanceTimeBy(999); runCurrent()
-        assertEquals(2, f.transport.connections.size)
-        advanceTimeBy(1); runCurrent()
+        advanceTimeBy(1_000); runCurrent()
         assertEquals(3, f.transport.connections.size)
-        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
         advanceTimeBy(100_000); runCurrent()
-        assertEquals(3, f.transport.connections.size) // exhausted: requires explicit Retry
+        assertEquals(3, f.transport.connections.size)
         assertTrue(f.transport.connections.all { it.closed })
         assertEquals(1, f.transport.maxActive)
+        f.client.fetch = null
         f.owner.dispatch(QuestionChatIntent.Retry)
         assertEquals(4, f.transport.connections.size)
     }
 
-    @Test fun serverLosingTransientRegistrationReattachesBeforeNewStreamAndSnapshot() = runTest {
+    @Test fun missingRuntimeRequiresExplicitStartRatherThanAutomaticActivation() = runTest {
         val f = Fixture(this)
         f.start()
         f.client.unavailable = QuestionChatAvailabilityError(QuestionChatAvailabilityCode.CHAT_NOT_STARTED, "relay restarted")
@@ -155,13 +164,18 @@ class QuestionChatRecoveryTest {
         advanceTimeBy(500); runCurrent()
         assertEquals(QuestionChatConnectionState.OFFLINE, f.owner.state.value.session?.connection)
         advanceTimeBy(1_000); runCurrent()
+        assertEquals(0, activations)
+        assertTrue(f.owner.state.value.requiresExplicitStart)
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(0, activations)
+        f.owner.dispatch(QuestionChatIntent.ActivateExact)
         assertEquals(1, activations)
         assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
         assertEquals(1, f.transport.maxActive)
         assertTrue(f.client.sends.isEmpty())
     }
 
-    @Test fun streamRejectionAfterRelayRestartReattachesWithoutRequiringSnapshotToOpen() = runTest {
+    @Test fun unopenedStreamMissingRuntimeAlsoRequiresExplicitStart() = runTest {
         val f = Fixture(this)
         f.start()
         var activations = 0
@@ -169,6 +183,9 @@ class QuestionChatRecoveryTest {
         f.transport.fact(QuestionChatEventTransportFact.Failure(QuestionChatUnavailableException(
             QuestionChatAvailabilityError(QuestionChatAvailabilityCode.CHAT_NOT_STARTED, "relay restarted"))))
         advanceTimeBy(500); runCurrent()
+        assertEquals(0, activations)
+        assertTrue(f.owner.state.value.requiresExplicitStart)
+        f.owner.dispatch(QuestionChatIntent.ActivateExact)
         assertEquals(1, activations)
         assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
     }
@@ -185,7 +202,7 @@ class QuestionChatRecoveryTest {
         assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
     }
 
-    @Test fun configurationPauseRetainsAmbiguousCommandButProcessRecreationDoesNot() = runTest {
+    @Test fun boundedCallCanTimeOutWhilePausedButProcessRecreationRestoresNoCommand() = runTest {
         val f = Fixture(this)
         f.start()
         f.client.send = { _, _ -> awaitCancellation() }
@@ -274,12 +291,154 @@ class QuestionChatRecoveryTest {
         assertEquals(QuestionChatConnectionState.OFFLINE, f.owner.state.value.session?.connection)
     }
 
+    @Test fun retryExpiresFromFirstDispatchBeforeServerDedupeTtlEvenWhilePaused() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.send = { _, _ -> throw IOException("lost ACK") }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("may already be sent"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        advanceTimeBy(180_000); runCurrent()
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(2, f.client.sends.size)
+        assertEquals(f.client.sends[0], f.client.sends[1])
+        f.owner.dispatch(QuestionChatIntent.SetForeground(false))
+        advanceTimeBy(60_000); runCurrent()
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("may already be sent", f.owner.state.value.draftText)
+        assertTrue(f.owner.state.value.draftNeedsReview)
+        assertTrue(f.owner.state.value.actionMessage.orEmpty().contains("expired"))
+        advanceTimeBy(120_000); runCurrent()
+        f.owner.dispatch(QuestionChatIntent.SetForeground(true))
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(2, f.client.sends.size)
+    }
+
+    @Test fun definitiveRejectionOnRetryRestoresTextAndAllowsAnotherOperation() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.send = { _, _ -> throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("keep this text"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        f.client.send = { _, _ -> QuestionChatCommandResult.Unavailable(QuestionChatAvailabilityError(QuestionChatAvailabilityCode.RATE_LIMITED, "slow down")) }
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("keep this text", f.owner.state.value.draftText)
+        assertTrue(f.owner.state.value.draftNeedsReview)
+    }
+
+    @Test fun authoritativeStopSupersedesAmbiguousSendAndRestoresItsDraft() = runTest {
+        val f = Fixture(this)
+        f.client.snapshot = snapshot(QuestionChatState.GENERATING)
+        f.start()
+        f.client.send = { _, _ -> throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("steer maybe sent"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        assertEquals(QuestionChatCommandPhase.RETRYABLE, f.owner.state.value.pendingCommand?.phase)
+        f.owner.dispatch(QuestionChatIntent.Stop)
+        assertEquals(1, f.client.stops.size)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("steer maybe sent", f.owner.state.value.draftText)
+        assertTrue(f.owner.state.value.draftNeedsReview)
+    }
+
+    @Test fun stopAlsoSupersedesAnInflightSendAndItsLateAckCannotWin() = runTest {
+        val f = Fixture(this)
+        f.client.snapshot = snapshot(QuestionChatState.GENERATING)
+        val ack = CompletableDeferred<Unit>()
+        f.client.send = { id, _ -> withContext(NonCancellable) { ack.await() }; accepted(id) }
+        f.start()
+        f.owner.dispatch(QuestionChatIntent.SendStarter(QuestionChatStarter.TEACH_ME))
+        f.owner.dispatch(QuestionChatIntent.Stop)
+        ack.complete(Unit); runCurrent()
+        assertEquals(1, f.client.stops.size)
+        assertNull(f.owner.state.value.lastAcceptedMode)
+        assertTrue(f.owner.state.value.draftText.isNotEmpty())
+    }
+
+    @Test fun discardRestoresSendAndRebindingRetainsOnlyBoundedRamDraftText() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.send = { _, _ -> throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("recover me"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        f.owner.dispatch(QuestionChatIntent.DiscardRetry)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("recover me", f.owner.state.value.draftText)
+        f.owner.bind(QuestionChatBindingKey("https://other.example/", "other"))
+        f.owner.bind(QuestionChatBindingKey("https://test.example/", "ask"))
+        assertEquals("recover me", f.owner.state.value.draftText)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertFalse(f.owner.state.value.toString().contains("recover me"))
+    }
+
+    @Test fun restoringAnOlderSendKeepsANewerDraftWithoutTruncatingEither() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.send = { _, _ -> throw IOException() }
+        val oldText = "o".repeat(8_000)
+        val newerText = "n".repeat(8_000)
+        f.owner.dispatch(QuestionChatIntent.DraftChanged(oldText))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        f.owner.dispatch(QuestionChatIntent.DraftChanged(newerText))
+        f.owner.dispatch(QuestionChatIntent.DiscardRetry)
+        val restored = f.owner.state.value.draftText
+        assertTrue(restored.contains(oldText) && restored.contains(newerText))
+        assertEquals(16_002, restored.length)
+        f.owner.dispatch(QuestionChatIntent.DraftChanged(restored.dropLast(1)))
+        assertEquals(16_001, f.owner.state.value.draftText.length)
+    }
+
+    @Test fun pausedOrRotatingOwnerAllowsOriginalBoundedCommandAckToFinish() = runTest {
+        val f = Fixture(this)
+        f.start()
+        val ack = CompletableDeferred<Unit>()
+        var cancelled = false
+        f.client.send = { id, _ -> try { ack.await(); accepted(id) } finally { cancelled = !ack.isCompleted } }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("one dispatch"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        f.owner.dispatch(QuestionChatIntent.SetForeground(false))
+        runCurrent()
+        assertFalse(cancelled)
+        assertEquals(QuestionChatCommandPhase.IN_FLIGHT, f.owner.state.value.pendingCommand?.phase)
+        assertTrue(f.transport.connections.all { it.closed })
+        ack.complete(Unit); runCurrent()
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals(QuestionChatSendMode.TURN, f.owner.state.value.lastAcceptedMode)
+        assertEquals(QuestionChatConnectionState.OFFLINE, f.owner.state.value.session?.connection)
+        f.owner.dispatch(QuestionChatIntent.SetForeground(true))
+        assertEquals(1, f.client.sends.size)
+        assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
+    }
+
+    @Test fun retryableStopClearsAsSoonAsAuthoritativeTurnFinishes() = runTest {
+        val f = Fixture(this)
+        f.client.snapshot = snapshot(QuestionChatState.GENERATING)
+        f.start()
+        f.client.stop = { throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.Stop)
+        f.transport.event(QuestionChatEvent.Lifecycle("ask", 1, QuestionChatState.READY))
+        assertNull(f.owner.state.value.pendingCommand)
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(1, f.client.stops.size)
+    }
+
+    @Test fun acceptedAckWithUnknownModeReleasesTheOperation() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.send = { id, _ -> QuestionChatCommandResult.Accepted(QuestionChatSendResponse(id, null)) }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("accepted"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("", f.owner.state.value.draftText)
+        assertNull(f.owner.state.value.lastAcceptedMode)
+    }
+
     private class Fixture(scope: TestScope) {
         val client = Client()
         val transport = Transport()
         val owner = QuestionChatOwner(client, transport, scope.backgroundScope,
             markdownParserDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scope.testScheduler),
-            reconnectDelaysMs = listOf(500, 1_000))
+            reconnectDelaysMs = listOf(500, 1_000), monotonicMillis = { scope.testScheduler.currentTime })
         fun start() {
             owner.dispatch(QuestionChatIntent.SetForeground(true))
             owner.bind(QuestionChatBindingKey("https://test.example/", "ask"))

@@ -213,7 +213,7 @@ class QuestionChatOwnerTest {
     }
 
     @Test
-    fun backgroundingCancelsInFlightSendAndMarksRetainedSnapshotOffline() = runTest {
+    fun backgroundingKeepsBoundedSendWhileClosingStream() = runTest {
         val transport = FakeQuestionChatEventTransport().apply { openReady.complete(Unit) }
         val snapshot = readySnapshot()
         val sendEntered = CompletableDeferred<Unit>()
@@ -241,11 +241,12 @@ class QuestionChatOwnerTest {
         sendEntered.await()
 
         owner.dispatch(QuestionChatIntent.SetForeground(false))
-        sendCancelled.await()
-        advanceUntilIdle()
-
+        runCurrent()
+        assertFalse(sendCancelled.isCompleted)
         assertEquals(QuestionChatConnectionState.OFFLINE, owner.state.value.session?.connection)
-        assertEquals(QuestionChatCommandPhase.RESYNCHRONIZING, owner.state.value.pendingCommand?.phase)
+        assertEquals(QuestionChatCommandPhase.IN_FLIGHT, owner.state.value.pendingCommand?.phase)
+        owner.close()
+        sendCancelled.await()
     }
 
     @Test

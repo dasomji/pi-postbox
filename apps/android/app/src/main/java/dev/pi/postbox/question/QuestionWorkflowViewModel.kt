@@ -202,6 +202,10 @@ class QuestionWorkflowViewModel(
         questionChatOwner.dispatch(QuestionChatIntent.Retry)
     }
 
+    fun discardQuestionChatRetry() {
+        questionChatOwner.dispatch(QuestionChatIntent.DiscardRetry)
+    }
+
     fun updateQuestionChatDraft(text: String) {
         if (state.protocolMismatch != null) return
         questionChatOwner.dispatch(QuestionChatIntent.DraftChanged(text))

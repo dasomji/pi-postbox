@@ -195,7 +195,7 @@ sealed interface QuestionChatCommandResult<out T> {
 
 data class QuestionChatSendResponse(
     val clientCommandId: String,
-    val mode: QuestionChatSendMode
+    val mode: QuestionChatSendMode? = null
 )
 
 data class QuestionChatStopResponse(

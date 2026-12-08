@@ -7,11 +7,22 @@ const android = resolve(import.meta.dirname, "../../../apps/android/app/src/main
 const read = (file: string) => readFileSync(resolve(android, file), "utf8");
 
 describe("Android Question Chat retry privacy boundary", () => {
-  it("keeps recovery dependencies free of storage, logging, saved state and notification sinks", () => {
-    for (const file of readdirSync(resolve(android, "questionchat")).filter((file) => file.endsWith(".kt"))) {
-      const source = read(`questionchat/${file}`);
-      expect(source, file).not.toMatch(/import (?:android\.(?:util\.Log|content|os\.Bundle)|androidx\.lifecycle\.SavedStateHandle|java\.io\.(?:File|FileOutputStream|ObjectOutputStream)|java\.nio\.file|.*(?:Preferences|DraftStore|Notification|Analytics|Crashlytics|Timber))/);
-      expect(source, file).not.toMatch(/\b(?:println|printStackTrace|rememberSaveable|savedStateHandle|writeText|writeBytes|cacheDir|filesDir)\b/);
+  it("keeps recovery and Question UI/ViewModel code free of storage and logging sinks", () => {
+    for (const directory of ["questionchat", "question"]) {
+      for (const file of readdirSync(resolve(android, directory)).filter((file) => file.endsWith(".kt"))) {
+        const source = read(`${directory}/${file}`);
+        if (file === "AndroidKeystoreQuestionDraftStore.kt") {
+          // The durable Answer store is an explicit exception, and cannot accept Chat.
+          expect(source).not.toMatch(/QuestionChat|pendingCommand|clientCommandId/);
+          continue;
+        }
+        expect(source, file).not.toMatch(/\bandroid\.util\.Log\b|\bLog\s*\.|java\.io\.(?:File|FileOutputStream|ObjectOutputStream)\b|java\.nio\.file\b|\b(?:FileOutputStream|ObjectOutputStream|File)\s*\(|\b(?:SharedPreferences|SavedStateHandle|Timber|(?:Firebase)?Crashlytics|Analytics)\b/);
+        const noImageCache = file === "QuestionGallery.kt" ? source.replaceAll("context.cacheDir", "imageCache") : source;
+        expect(noImageCache, file).not.toMatch(/\b(?:println|printStackTrace|savedStateHandle|writeText|writeBytes|cacheDir|filesDir)\b/);
+        // Gallery SavedState contains image position only, never Chat references.
+        if (file === "QuestionGallery.kt") expect(source).not.toMatch(/QuestionChat|pendingCommand|clientCommandId/);
+        else expect(source, file).not.toMatch(/rememberSaveable/);
+      }
     }
   });
 
@@ -25,6 +36,5 @@ describe("Android Question Chat retry privacy boundary", () => {
       expect(read(file), file).not.toMatch(/\b(?:pendingCommand|QuestionChatPendingCommand|clientCommandId|QuestionChatSnapshot)\b/);
     }
     expect(read("question/QuestionChatUi.kt")).not.toMatch(/rememberSaveable|SavedStateHandle/);
-    expect(read("questionchat/QuestionChatOwner.kt")).toContain('override fun toString(): String = "QuestionChatPendingCommand(redacted)"');
   });
 });

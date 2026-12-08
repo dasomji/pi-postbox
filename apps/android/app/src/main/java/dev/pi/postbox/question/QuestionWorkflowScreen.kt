@@ -141,7 +141,8 @@ fun QuestionWorkflowScreen(
     onHandleBack: () -> Boolean,
     modifier: Modifier = Modifier,
     serverIdentityText: String? = null,
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    onDiscardQuestionChatRetry: () -> Unit = {}
 ) {
     // Set when the answer is stamped (submitted); cleared again if the submit errors.
     var stampedRequestId by remember { mutableStateOf<String?>(null) }
@@ -353,6 +354,8 @@ fun QuestionWorkflowScreen(
                                             QuestionChatPanel(
                                                 workflow = questionChat,
                                                 onRetry = onRetryQuestionChat,
+                                                onDiscard = onDiscardQuestionChatRetry,
+                                                onStart = onStartQuestionChat,
                                                 onDraftChanged = onQuestionChatDraftChanged,
                                                 onSendDraft = onSendQuestionChatDraft,
                                                 onSendStarter = onSendQuestionChatStarter,

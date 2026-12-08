@@ -378,6 +378,7 @@ private fun ConnectedQuestionWorkflow(
         onRefresh = inbox::refresh,
         onStartQuestionChat = workflowViewModel::startQuestionChat,
         onRetryQuestionChat = workflowViewModel::retryQuestionChat,
+        onDiscardQuestionChatRetry = workflowViewModel::discardQuestionChatRetry,
         onSelectQuestionChatTab = workflowViewModel::selectQuestionChatTab,
         onQuestionChatDraftChanged = workflowViewModel::updateQuestionChatDraft,
         onSendQuestionChatDraft = workflowViewModel::sendQuestionChatDraft,

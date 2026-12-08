@@ -1126,10 +1126,19 @@ export class QuestionChatRuntimeRegistry {
       expiresAt: Number.POSITIVE_INFINITY
     };
     commands.set(commandId, retained);
-    void result.finally(() => {
+    const settle = () => {
       retained.settled = true;
       retained.expiresAt = Date.now() + 5 * 60_000;
-    }).catch(() => undefined);
+    };
+    void result.then(settle, (error: unknown) => {
+      // These errors reject before acceptance. Keep ambiguous runtime_failure
+      // outcomes: rerunning accepted runtime work could duplicate a turn.
+      if (error instanceof QuestionChatRuntimeError && [
+        "runtime_busy", "rate_limited", "extension_offline", "command_timeout", "chat_not_started"
+      ].includes(error.code)) {
+        if (commands.get(commandId) === retained) commands.delete(commandId);
+      } else settle();
+    });
   }
 
   private pruneCommandOutcomes(): void {

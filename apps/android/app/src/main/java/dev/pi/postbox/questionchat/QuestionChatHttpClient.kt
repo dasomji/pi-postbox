@@ -194,7 +194,11 @@ internal fun parseSendResponse(body: JsonObject): QuestionChatCommandResult<Ques
         "accepted" -> QuestionChatCommandResult.Accepted(
             QuestionChatSendResponse(
                 clientCommandId = body.requiredString("clientCommandId"),
-                mode = QuestionChatSendMode.fromWire(body.requiredString("mode"))
+                mode = when (body["mode"]?.jsonPrimitive?.contentOrNull) {
+                    "turn" -> QuestionChatSendMode.TURN
+                    "steer" -> QuestionChatSendMode.STEER
+                    else -> null
+                }
             )
         )
         "unavailable" -> QuestionChatCommandResult.Unavailable(parseAvailabilityError(body.requiredObject("error")))
