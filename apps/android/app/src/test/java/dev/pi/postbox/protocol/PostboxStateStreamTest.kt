@@ -21,10 +21,16 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PostboxStateStreamTest {
+    // Bound blocking HTTP reads inside runCurrent() as well as latch/request waits.
+    @get:Rule
+    val timeout: Timeout = Timeout.seconds(30)
+
     private val server = MockWebServer()
 
     @After
@@ -127,7 +133,7 @@ class PostboxStateStreamTest {
         }
     }
 
-    @Test(timeout = 30_000)
+    @Test
     fun concurrentStartCallsAreIdempotentAndDoNotBlockCallers() = runTest {
         server.enqueue(sseResponse(representativeStateJson()))
         val dispatcher = CountingDispatcher(StandardTestDispatcher(testScheduler))
@@ -307,6 +313,9 @@ class PostboxStateStreamTest {
     }
 }
 
+// This wrapper deliberately counts dispatches without implementing Delay:
+// the concurrent-start test never advances the stream's retry delay. Tests
+// that advance retry time use StandardTestDispatcher directly.
 private class CountingDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
     val dispatchCount = AtomicInteger()
 
