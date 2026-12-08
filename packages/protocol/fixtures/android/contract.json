@@ -104,8 +104,8 @@
     "health": {
       "ok": true,
       "service": "pi-postbox",
-      "version": "0.5.24",
-      "buildId": "0.5.24+contract",
+      "version": "0.5.25",
+      "buildId": "0.5.25+contract",
       "protocolVersion": "0.1.12",
       "profile": {
         "kind": "production",
