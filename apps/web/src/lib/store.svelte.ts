@@ -38,7 +38,30 @@ export function comparePendingRequests(a: AskRequestSnapshot, b: AskRequestSnaps
   return Date.parse(a.createdAt) - Date.parse(b.createdAt);
 }
 
+export interface QuestionDraft {
+  revision: number;
+  selected: string[];
+  note: string;
+}
+
 export class PostboxStore {
+  // Tab-local answer drafts only; Question Chat state never enters this cache.
+  private readonly questionDrafts = new Map<string, QuestionDraft>();
+
+  questionDraft(request: AskRequestSnapshot): QuestionDraft {
+    let draft = this.questionDrafts.get(request.requestId);
+    if (!draft || draft.revision !== request.revision) {
+      const fresh = $state<QuestionDraft>({ revision: request.revision, selected: [], note: "" });
+      draft = fresh;
+      if (request.status === "pending") this.questionDrafts.set(request.requestId, draft);
+    }
+    return draft;
+  }
+
+  discardQuestionDraft(requestId: string): void {
+    this.questionDrafts.delete(requestId);
+  }
+
   /**
    * Requests this tab is resolving itself. Their snapshot transition to a terminal
    * status must not auto-deselect, so the local answer flow keeps its delivered-stamp
@@ -227,6 +250,12 @@ export class PostboxStore {
       : undefined;
 
     if (previouslySelectedRequest && !this.displayedRequest) this.displayedRequest = previouslySelectedRequest;
+    for (const [requestId, draft] of this.questionDrafts) {
+      const request = next.requests.find((entry) => entry.requestId === requestId);
+      if (!request || request.status !== "pending" || request.revision !== draft.revision) {
+        this.questionDrafts.delete(requestId);
+      }
+    }
     this.snapshot = { status: "ready", data: next };
     this.syncing = false;
     if (this.lastHealth) this.connection = { status: "connected", health: this.lastHealth };
@@ -277,6 +306,11 @@ export class PostboxStore {
         this.applyStateSnapshot(next, sequence);
         return this.snapshot.status === "ready" ? this.snapshot.data : next;
       })
+      .catch((error: unknown) => {
+        // A newer authoritative snapshot also supersedes a failed/expired read.
+        if (sequence < this.appliedSnapshotSequence && this.snapshot.status === "ready") return this.snapshot.data;
+        throw error;
+      })
       .finally(() => {
         if (this.snapshotLoadPromise === tracked) this.snapshotLoadPromise = undefined;
       });
@@ -325,6 +359,8 @@ export class PostboxStore {
     let cancelled = false;
     let fallbackTimer: ReturnType<typeof setInterval> | undefined;
     let events: EventSource | undefined;
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelLegacyProbe: (() => void) | undefined;
     let polling = false;
     const startupAbort = new AbortController();
     let recoveryAbort: AbortController | undefined;
@@ -428,21 +464,96 @@ export class PostboxStore {
         startPollingFallback();
       } else if (!events || events.readyState === 2) {
         deferredLiveState = undefined;
-        events = new EventSource("/api/state/events");
-        events.addEventListener("state", (event) => {
-          if (cancelled) return;
-          const data = String((event as MessageEvent).data);
-          if (!this.lastHealth) deferredLiveState = { data, sequence: ++this.snapshotSequence };
-          else applyLiveState(data);
-        });
-        events.onerror = () => {
-          if (cancelled) return;
+        cancelLegacyProbe?.();
+        const source = new EventSource("/api/state/events");
+        events = source;
+        let receivedState = false;
+        let sawHeartbeat = false;
+        let legacy = false;
+        let observation = 0;
+        let initialStateDeadline = Date.now() + LIVE_STATE_TIMEOUT_MS;
+        const streamError = () => {
+          if (cancelled || events !== source) return;
+          ++observation;
+          cancelLegacyProbe?.();
+          clearTimeout(watchdogTimer);
           deferredLiveState = undefined;
           this.lastHealth = undefined;
           this.connection = { status: "unavailable", message: "Live updates disconnected. Reconnecting…" };
           this.syncing = true;
           startPollingFallback();
         };
+        const probeLegacyServer = async (observed: number) => {
+          const controller = new AbortController();
+          let rejectProbe!: (error: unknown) => void;
+          const deadline = new Promise<never>((_resolve, reject) => { rejectProbe = reject; });
+          const timeout = setTimeout(() => {
+            const error = new DOMException("Stream liveness check timed out", "TimeoutError");
+            controller.abort(error);
+            rejectProbe(error);
+          }, 4_000);
+          const cancel = () => {
+            clearTimeout(timeout);
+            controller.abort();
+            rejectProbe(controller.signal.reason);
+          };
+          cancelLegacyProbe = cancel;
+          try {
+            // Old servers send only SSE comments, which EventSource cannot expose.
+            // Probe without changing Connected or disabling delivery. Bound the whole
+            // health response, including hung bodies and transports ignoring abort.
+            await Promise.race([fetchHealth(controller.signal), deadline]);
+            if (!cancelled && events === source && observation === observed && !sawHeartbeat) legacy = true;
+          } catch {
+            if (!cancelled && events === source && observation === observed) {
+              source.close();
+              streamError();
+            }
+          } finally {
+            clearTimeout(timeout);
+            if (cancelLegacyProbe === cancel) cancelLegacyProbe = undefined;
+          }
+        };
+        const observeActivity = () => {
+          if (cancelled || events !== source) return;
+          const observed = ++observation;
+          cancelLegacyProbe?.();
+          clearTimeout(watchdogTimer);
+          if (legacy && receivedState) return;
+          // Heartbeats must not extend the initial state bootstrap bound.
+          const delay = receivedState ? LIVE_STATE_TIMEOUT_MS : Math.max(0, initialStateDeadline - Date.now());
+          watchdogTimer = setTimeout(() => {
+            if (cancelled || events !== source || observation !== observed) return;
+            if (receivedState && !sawHeartbeat) {
+              void probeLegacyServer(observed);
+            } else {
+              source.close();
+              streamError();
+            }
+          }, delay);
+        };
+        observeActivity();
+        source.addEventListener("open", () => {
+          receivedState = false;
+          sawHeartbeat = false;
+          legacy = false;
+          initialStateDeadline = Date.now() + LIVE_STATE_TIMEOUT_MS;
+          observeActivity();
+        });
+        source.addEventListener("heartbeat", () => {
+          sawHeartbeat = true;
+          legacy = false;
+          observeActivity();
+        });
+        source.addEventListener("state", (event) => {
+          if (cancelled || events !== source) return;
+          receivedState = true;
+          observeActivity();
+          const data = String((event as MessageEvent).data);
+          if (!this.lastHealth) deferredLiveState = { data, sequence: ++this.snapshotSequence };
+          else applyLiveState(data);
+        });
+        source.onerror = streamError;
       }
     };
 
@@ -479,6 +590,8 @@ export class PostboxStore {
       startupAbort.abort();
       recoveryAbort?.abort();
       events?.close();
+      cancelLegacyProbe?.();
+      clearTimeout(watchdogTimer);
       if (fallbackTimer) clearInterval(fallbackTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
@@ -487,6 +600,7 @@ export class PostboxStore {
 
 const SIDEBAR_RECENT_OFFLINE_WINDOW_MS = 5 * 60 * 1000;
 const STALE_AFTER_RESUME_MS = 10_000;
+const LIVE_STATE_TIMEOUT_MS = 45_000;
 
 function isSidebarSessionVisible(session: SessionSnapshot, snapshotTimestamp: string | undefined): boolean {
   if (session.presence !== "offline") return true;

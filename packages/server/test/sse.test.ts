@@ -2,7 +2,7 @@
 import { StateSnapshotSchema, type ExtensionClientMessage, type StateSnapshot } from "@pi-postbox/protocol";
 import type { FastifyInstance } from "fastify";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPostboxApp } from "../src/app.js";
 
 const apps: Array<{ close: () => Promise<void> }> = [];
@@ -140,6 +140,36 @@ class SseClient {
 }
 
 describe("browser state SSE reactivity", () => {
+  it("sends named heartbeat events every 15 seconds on an otherwise quiet stream", async () => {
+    const app = await createPostboxApp({ databasePath: ":memory:", now: () => 5_000 });
+    apps.push(app);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    // Keep networking and deadlines real; advance only the server heartbeat interval.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const response = await fetch(`http://127.0.0.1:${listenerPort(app)}/api/state/events`, { signal: controller.signal });
+      reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      expect(decoder.decode((await reader.read()).value)).toContain("event: state\n");
+      for (let count = 0; count < 2; count++) {
+        let arrived = false;
+        const frame = reader.read().then((chunk) => { arrived = true; return decoder.decode(chunk.value); });
+        await vi.advanceTimersByTimeAsync(14_999);
+        expect(arrived).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await frame).toBe(`event: heartbeat\ndata: ${JSON.stringify({ protocolVersion: response.headers.get("X-Postbox-Protocol-Version") })}\n\n`);
+      }
+    } finally {
+      controller.abort();
+      await reader?.cancel().catch(() => undefined);
+      // Let the close callback dispose its interval using the same clock that created it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      vi.useRealTimers();
+    }
+  });
+
   it("broadcasts a durable Chat-proposed option without resolving or selecting the Question", async () => {
     const app = await createPostboxApp({ databasePath: ":memory:", now: () => 5_000 });
     apps.push(app);

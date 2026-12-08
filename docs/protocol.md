@@ -20,7 +20,7 @@ Current protocol payloads contain no top-level handoff `context`. Database start
 | `GET /healthz` | Health/status check and authoritative server profile identity for clients, wrappers, smoke tests, and operators. |
 | `GET /` | Built Svelte UI shell served by `pi-postbox-server`. |
 | `GET /api/state` | Current live-state snapshot: sessions plus pending ask request snapshots only. Terminal requests remain available through History. |
-| `GET /api/state/events` | Authoritative live-state SSE bootstrap. Sends one fresh pending-only `state` event on connection/reconnection, then snapshots after changes. |
+| `GET /api/state/events` | Authoritative live-state SSE bootstrap. Sends one fresh pending-only `state` event on connection/reconnection, then snapshots after changes. Sends a named `heartbeat` event every 15 seconds. |
 | `GET /api/requests` | Request list, optionally filtered with `?status=pending|answered|cancelled|expired|superseded`. |
 | `POST /api/requests/:requestId/answer` | Browser/user answer action. First pending answer wins. A stale `expectedRevision` returns HTTP 409 with `error: "stale_revision"`. |
 | `POST /api/requests/:requestId/cancel` | Browser/user cancel action. |
@@ -35,6 +35,19 @@ Current protocol payloads contain no top-level handoff `context`. Database start
 | `POST /admin/shutdown` | Gracefully stop the server. Loopback-only: rejected (403) unless the request comes straight from `127.0.0.1`/`::1` with no proxy-forwarding headers, so it is unreachable through Tailscale/lizardtail. Returns `202` then closes the app and exits. Used by `npm run dev` to stop a production server holding the canonical port. |
 
 Dynamic `/api/*` responses declare `Cache-Control: no-store`. Eligible non-streaming responses negotiate Brotli or gzip above the server compression threshold; hijacked event streams preserve immediate streaming semantics. Dashboard startup and notification routing use the state event stream's initial snapshot rather than also fetching `/api/state`. A reconnect receives a new authoritative snapshot, replacing state that may have gone stale while disconnected.
+
+The state stream's `heartbeat` is a transport liveness event with only
+`protocolVersion` in its JSON data. It does not change Question state. Clients
+ignore unknown named events; older web and Android clients keep consuming `state`
+without parsing heartbeats. After observing heartbeats, the web client treats 45
+seconds without a `state` or `heartbeat` event as a stream failure, closes that
+subscription and uses the normal health/snapshot recovery path. If state arrived
+but no heartbeat has been observed, the client first probes health with a four-second
+deadline. A healthy response identifies a legacy comment-only server and disarms
+inactivity detection for that subscription. A later heartbeat re-enables it. The
+initial state must still arrive within 45 seconds, even if heartbeats arrive first.
+An outage retains pending Questions and answer drafts while disabling delivery until fresh compatible state returns. This additive
+transport event does not change the snapshot schemas or generated Android contract.
 
 Every `/healthz` and `/api/*` response carries `X-Postbox-Protocol-Version`. Every Android-facing JSON, state SSE, Question Chat SSE, and FCM envelope also carries required top-level `protocolVersion` evidence. Android sends `X-Postbox-Client-Protocol-Version` on every request. A present client version that is not exactly equal to the server protocol receives a versioned `426 Upgrade Required` response before route logic or any state-changing command executes; the header may be absent only for browser and legacy clients during migration.
 
@@ -288,7 +301,7 @@ Package-local autostart is a client recovery behavior for `write_question` and t
 - Treat `requestId`, `sessionId`, `machineId`, and `projectId` as stable protocol identifiers.
 - Handle unknown fields gracefully.
 - Use `/healthz` to confirm service and protocol version before relying on newer fields.
-- Package 0.5.27 uses protocol 0.1.12 and Android 0.5.4 (versionCode 16). Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
+- Package 0.5.28 uses protocol 0.1.12 and Android 0.5.4 (versionCode 16). Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
 - Question Chat uses `forkKind: "fresh"`. Legacy exact-fork manifests are discarded on recovery; update the server, extension and clients together.
 - Package version 0.2.6 retains protocol compatibility version 0.1.8 and updates Android 0.4.1 to submit the current Question revision required by the Answer endpoint. Package version 0.2.5 retains protocol compatibility version 0.1.8, prevents stale durable owner counts from hiding locally tracked open Questions in status surfaces, makes published package updates robust on npm 11, and prebuilds the shared protocol before clean-checkout test runs. Package version 0.2.3 retains protocol compatibility version 0.1.8 and adds validated npm Trusted Publishing from pushes to the main branch through GitHub Actions OIDC. Package version 0.2.2 retained protocol compatibility version 0.1.8 and changed release packaging metadata only. Package version 0.2.1 introduced protocol compatibility version 0.1.8, adds server-enforced bulk-read limits and paged status/history/owner envelopes, emits compact stateless cursors, and omits inactive owners by default. Matching extension/server/protocol builds are required. Package version 0.2.0 used protocol 0.1.7, merged Question creation and updates into the model-facing `write_question` tool, and extended create receipts with current content/ownership revisions and lifecycle status. Package version 0.1.9 used protocol 0.1.6 and required ambiguity on new Questions, simplified model-facing parent/expiry fields, renamed legacy option `meaning` to `impact`, removed top-level handoff context and per-option context, removed reconstructed Question Chat, and used exact-fork Chat only. Package version 0.1.8 added single-Question receipt disposition and suppressed autostart when exact live-profile identity proved that `/reload` retained an incompatible protocol dependency; a full Pi restart was then required. Package version 0.1.7 added compact recovery views, explicit exact-owner schemas, and a compact model-facing update schema.
 - V1 has no app-level authentication; restrict network reachability with Tailscale/lizardtail or an external auth proxy.

@@ -30,7 +30,9 @@
 
   const deliveryNoticeId = $props.id();
   let showContext = $state(false);
-  let showNote = $state(false);
+  // Open the editor when remounting a saved draft.
+  // svelte-ignore state_referenced_locally
+  let showNote = $state(Boolean(form.note));
   let contextPanelOpener = $state<HTMLElement | null>(null);
   // Set when the answer is stamped (submitted); cleared again if the submit errors.
   let stamped = $state(false);

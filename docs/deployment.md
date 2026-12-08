@@ -155,7 +155,7 @@ curl <printed-url>/api/state
 curl <printed-url>/api/history
 ```
 
-`/api/state/events` is an SSE stream for browser clients and can also be used by simple monitors that understand Server-Sent Events.
+`/api/state/events` is an SSE stream for browser clients and can also be used by simple monitors that understand Server-Sent Events. Consumers must filter on `event: state` when reading snapshots; the stream also sends named `heartbeat` events every 15 seconds.
 
 ## Release/readiness smoke test
 

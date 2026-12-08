@@ -58,6 +58,16 @@ class FakeEventSource {
     for (const listener of this.listeners.get("state") ?? []) listener(event);
   }
 
+  emitOpen(): void {
+    this.readyState = 1;
+    for (const listener of this.listeners.get("open") ?? []) listener(new Event("open"));
+  }
+
+  emitHeartbeat(): void {
+    this.readyState = 1;
+    for (const listener of this.listeners.get("heartbeat") ?? []) listener(new MessageEvent("heartbeat", { data: "{}" }));
+  }
+
   close(): void { this.readyState = 2; }
 }
 
@@ -79,6 +89,252 @@ afterEach(() => {
 });
 
 describe("dashboard live-state bootstrap", () => {
+  it("keeps a legacy comment-only stream connected across multiple watchdog intervals", async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn(async () => Response.json(createHealthResponse({ startedAtMs: 1_000 })));
+    vi.stubGlobal("fetch", fetcher);
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      source.emitState(SNAPSHOT);
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(fetcher).toHaveBeenCalledTimes(2); // Startup plus the legacy capability probe.
+      expect(store.connection.status).toBe("connected");
+      expect(store.syncing).toBe(false);
+      expect(source.readyState).toBe(1);
+      source.emitState(SNAPSHOT); // Further changes must not rearm the legacy inactivity check.
+      await vi.advanceTimersByTimeAsync(135_000);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(store.connection.status).toBe("connected");
+      // A server upgraded in place can start emitting heartbeats on this subscription.
+      source.emitHeartbeat();
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(source.readyState).toBe(2);
+    } finally { stop(); }
+  });
+
+  it.each(["headers", "body"])("bounds a hung legacy health probe's %s and enters recovery", async (phase) => {
+    vi.useFakeTimers();
+    let offline = false;
+    let probeSignal: AbortSignal | null | undefined;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (!offline) return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
+      probeSignal ??= init?.signal;
+      if (phase === "headers") return new Promise<Response>(() => {});
+      return { ok: true, json: () => new Promise(() => {}) } as Response;
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      source.emitState(SNAPSHOT);
+      offline = true;
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(store.connection.status).toBe("connected"); // Probe does not interrupt delivery.
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(probeSignal?.aborted).toBe(true);
+      expect(source.readyState).toBe(2);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.pendingRequests).toHaveLength(1);
+    } finally { stop(); }
+  });
+
+  it("invalidates an in-flight legacy probe when a heartbeat arrives or the store stops", async () => {
+    vi.useFakeTimers();
+    let releaseProbe!: (response: Response) => void;
+    let signal: AbortSignal | null | undefined;
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (++calls === 1) return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
+      signal = init?.signal;
+      return new Promise<Response>((resolve) => { releaseProbe = resolve; });
+    }));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      source.emitState(SNAPSHOT);
+      await vi.advanceTimersByTimeAsync(45_000);
+      source.emitHeartbeat();
+      expect(signal?.aborted).toBe(true);
+      releaseProbe(Response.json(createHealthResponse({ startedAtMs: 1_000 })));
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(source.readyState).toBe(2); // Late probe success cannot disarm a heartbeat-capable stream.
+      const callsAtStop = calls;
+      stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(calls).toBe(callsAtStop);
+    } finally { stop(); }
+  });
+
+  it("aborts a pending legacy probe on cleanup without applying its late failure", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | null | undefined;
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (++calls === 1) return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
+      signal = init?.signal;
+      return new Promise<Response>(() => {});
+    }));
+    const stop = store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const source = FakeEventSource.instances[0]!;
+    source.emitState(SNAPSHOT);
+    await vi.advanceTimersByTimeAsync(45_000);
+    stop();
+    expect(signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(calls).toBe(2);
+    expect(store.connection.status).toBe("connected");
+  });
+
+  it("rearms the watchdog when native EventSource reconnects without delivering state", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input) === "/healthz"
+      ? createHealthResponse({ startedAtMs: 1_000 }) : SNAPSHOT)));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      source.emitState(SNAPSHOT);
+      source.readyState = 0;
+      source.onerror?.(new Event("error"));
+      source.emitOpen(); // Headers arrive after native reconnect, but no state/heartbeats follow.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.connection.status).toBe("connected"); // Recovery's HTTP snapshot succeeded.
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(source.readyState).toBe(2);
+      expect(FakeEventSource.instances).toHaveLength(2);
+    } finally { stop(); }
+  });
+
+  it("detects a silently dead stream within three heartbeat intervals and recovers on resume", async () => {
+    vi.useFakeTimers();
+    let offline = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (offline) throw new TypeError("Host asleep");
+      return Response.json(String(input) === "/healthz" ? createHealthResponse({ startedAtMs: 1_000 }) : SNAPSHOT);
+    }));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const events = FakeEventSource.instances[0]!;
+      events.emitState(SNAPSHOT);
+      store.selectRequest("ask-notification");
+      const draft = store.questionDraft(SNAPSHOT.requests[0]!);
+      draft.selected = ["ship"];
+      draft.note = "Resume this answer";
+      await vi.advanceTimersByTimeAsync(30_000);
+      events.emitHeartbeat();
+      offline = true;
+      await vi.advanceTimersByTimeAsync(44_999);
+      expect(store.connection.status).toBe("connected");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.readyState).toBe(2);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.syncing).toBe(true);
+      expect(store.selectedRequest?.status).toBe("pending");
+      expect(store.questionDraft(SNAPSHOT.requests[0]!)).toEqual(draft);
+      offline = false;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      const replacement = FakeEventSource.instances[1]!;
+      replacement.emitState(SNAPSHOT);
+      expect(store.connection.status).toBe("connected");
+      expect(store.syncing).toBe(false);
+      // A stale callback from the closed stream must not touch the new subscription.
+      events.onerror?.(new Event("error"));
+      events.emitState({ ...SNAPSHOT, requests: [] });
+      expect(store.pendingRequests).toHaveLength(1);
+      for (let count = 0; count < 4; count++) {
+        await vi.advanceTimersByTimeAsync(15_000);
+        replacement.emitHeartbeat();
+        expect(store.connection.status).toBe("connected");
+      }
+      stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(FakeEventSource.instances).toHaveLength(2);
+    } finally { stop(); }
+  });
+
+  it("times out a subscription that never delivers its initial state", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(createHealthResponse({ startedAtMs: 1_000 }))));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      await vi.advanceTimersByTimeAsync(30_000);
+      source.emitHeartbeat();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(source.readyState).toBe(2);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.syncing).toBe(true);
+    } finally { stop(); }
+  });
+
+  it("releases a hung visibility refresh and shared notification read so recovery can retry", async () => {
+    vi.useFakeTimers();
+    let hanging = true;
+    let signal: AbortSignal | null | undefined;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/healthz") return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
+      if (hanging) {
+        signal = init?.signal;
+        return new Promise<Response>(() => {}); // Even a transport ignoring abort cannot hold callers.
+      }
+      return Response.json(SNAPSHOT);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      FakeEventSource.instances[0]!.emitState(SNAPSHOT);
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      const notification = store.openRequestFromNotification("ask-notification");
+      expect(fetcher.mock.calls.filter(([url]) => url === "/api/state")).toHaveLength(1);
+      const visibilitySignal = signal;
+      await vi.advanceTimersByTimeAsync(4_000);
+      await notification;
+      expect(visibilitySignal?.aborted).toBe(true);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.pendingRequests).toHaveLength(1);
+      hanging = false;
+      await store.openRequestFromNotification("ask-notification");
+      expect(store.selection).toEqual({ kind: "request", requestId: "ask-notification" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.connection.status).toBe("connected");
+      expect(store.syncing).toBe(false);
+    } finally { stop(); }
+  });
+
+  it("lets a healthy snapshot body finish after the response-header deadline", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      signal = init?.signal;
+      return new Response(new ReadableStream({ start(controller) {
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(SNAPSHOT)));
+          controller.close();
+        }, 12_000);
+      } }));
+    }));
+    let finished = false;
+    const refresh = store.refresh().then(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(finished).toBe(false);
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(7_000);
+    await refresh;
+    expect(store.pendingRequests).toHaveLength(1);
+    expect(signal?.aborted).toBe(false);
+  });
+
   it("immediately retries a failed recovery when the stream is no longer OPEN", async () => {
     vi.useFakeTimers();
     let rejectRecovery!: (error: Error) => void;
@@ -393,7 +649,11 @@ describe("dashboard live-state bootstrap", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === "/healthz") return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
       stateReads++;
-      return new Promise<Response>((resolve) => { releaseState = resolve; });
+      // Headers arrive, but the body is slow. The headers deadline must not
+      // create overlapping reads while this transfer is still pending.
+      return { ok: true, json: () => new Promise((resolve) => {
+        releaseState = (response) => { void response.json().then(resolve); };
+      }) } as Response;
     }));
     const stop = store.start();
     try {

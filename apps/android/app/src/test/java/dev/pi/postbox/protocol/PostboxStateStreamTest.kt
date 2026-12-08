@@ -4,6 +4,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.filter
@@ -11,6 +12,8 @@ import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -36,6 +39,40 @@ class PostboxStateStreamTest {
     @After
     fun tearDown() {
         server.shutdown()
+    }
+
+    @Test
+    fun stateStreamIgnoresNamedHeartbeatsBetweenStateEvents() = runBlocking {
+        val initial = compactJson(representativeStateJson(requestId = "before-heartbeat"))
+        val update = compactJson(representativeStateJson(requestId = "after-heartbeat"))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setHeader(POSTBOX_PROTOCOL_VERSION_HEADER, GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION)
+                .setBody(
+                    "event: state\ndata: $initial\n\n" +
+                        "event: heartbeat\ndata: {\"protocolVersion\":\"${GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION}\"}\n\n" +
+                        "event: future-transport-event\ndata: not-state-json\n\n" +
+                        "event: state\ndata: $update\n\n"
+                )
+        )
+        val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString(), reconnectDelayMs = 60_000L)
+        val connectedStates = mutableListOf<PostboxStateStreamStatus.Connected>()
+        val collection = launch {
+            stream.states.filterIsInstance<PostboxStateStreamStatus.Connected>().take(2).toList(connectedStates)
+        }
+        try {
+            stream.start()
+            withTimeout(10.seconds) { collection.join() }
+            assertEquals(listOf("before-heartbeat", "after-heartbeat"), connectedStates.map { it.latestState.requests.single().requestId })
+            assertTrue(stream.states.replayCache.none { it is PostboxStateStreamStatus.IncompatibleProtocol })
+            assertTrue(stream.states.replayCache.none {
+                it is PostboxStateStreamStatus.Reconnecting && it.reason.startsWith("Malformed state event")
+            })
+        } finally {
+            stream.close()
+        }
     }
 
     @Test
