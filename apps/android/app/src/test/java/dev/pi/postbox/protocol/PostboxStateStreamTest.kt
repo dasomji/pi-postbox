@@ -15,6 +15,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -179,6 +181,7 @@ class PostboxStateStreamTest {
             reconnectDelayMs = 60_000L,
             dispatcher = dispatcher
         )
+        val seen = recordStatuses(stream)
         val threadCount = 8
         val executor = Executors.newFixedThreadPool(threadCount)
         val readyGate = CountDownLatch(threadCount)
@@ -200,13 +203,13 @@ class PostboxStateStreamTest {
             // Every caller must return before even the first HTTP request/status.
             // The JUnit timeout is only a deadlock watchdog, not a latency assertion.
             assertEquals(0, server.requestCount)
-            assertTrue(stream.states.replayCache.none { it is PostboxStateStreamStatus.Connected })
+            assertTrue(seen.none { it is PostboxStateStreamStatus.Connected })
             assertEquals("Concurrent start() calls should schedule exactly one SSE loop", 1, dispatcher.dispatchCount.get())
 
             runCurrent()
             assertEquals("Concurrent start() calls should share one SSE loop", 1, server.requestCount)
             assertEquals("/api/state/events", server.takeRequest().path)
-            assertEquals(1, stream.states.replayCache.filterIsInstance<PostboxStateStreamStatus.Connected>().size)
+            assertEquals(1, seen.filterIsInstance<PostboxStateStreamStatus.Connected>().size)
         } finally {
             executor.shutdownNow()
             stream.close()
@@ -263,18 +266,19 @@ class PostboxStateStreamTest {
             reconnectDelayMs = 10L,
             dispatcher = StandardTestDispatcher(testScheduler)
         )
+        val seen = recordStatuses(stream)
 
         try {
             stream.start()
             runCurrent()
             advanceTimeBy(10)
             runCurrent()
-            val connected = stream.states.replayCache.filterIsInstance<PostboxStateStreamStatus.Connected>().single()
+            val connected = seen.filterIsInstance<PostboxStateStreamStatus.Connected>().single()
 
             assertEquals("ask-after-502", connected.latestState.requests.single().requestId)
             assertEquals("/api/state/events", server.takeRequest().path)
             assertEquals("/api/state/events", server.takeRequest().path)
-            assertTrue(stream.states.replayCache.none { it is PostboxStateStreamStatus.IncompatibleProtocol })
+            assertTrue(seen.none { it is PostboxStateStreamStatus.IncompatibleProtocol })
         } finally {
             stream.close()
         }
@@ -360,4 +364,11 @@ private class CountingDispatcher(private val delegate: CoroutineDispatcher) : Co
         dispatchCount.incrementAndGet()
         delegate.dispatch(context, block)
     }
+}
+
+/** Records every emitted status; the stream only replays its latest status. */
+private fun TestScope.recordStatuses(stream: OkHttpPostboxStateStream): List<PostboxStateStreamStatus> {
+    val seen = java.util.Collections.synchronizedList(mutableListOf<PostboxStateStreamStatus>())
+    backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { stream.states.toList(seen) }
+    return seen
 }
