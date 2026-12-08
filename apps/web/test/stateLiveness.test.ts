@@ -12,6 +12,7 @@ import { PostboxStore } from "../src/lib/store.svelte";
 // A real HTTP SSE adapter for this Node journey; the store still uses the browser
 // EventSource interface. No synthetic stream errors or clock advancement here.
 class HttpEventSource extends EventTarget {
+  static heartbeatCount = 0;
   readyState = 0;
   onerror: ((event: Event) => unknown) | null = null;
   private readonly controller = new AbortController();
@@ -41,6 +42,7 @@ class HttpEventSource extends EventTarget {
           buffer = buffer.slice(boundary + 2);
           const name = lines.find((line) => line.startsWith("event: "))?.slice(7);
           const data = lines.filter((line) => line.startsWith("data: ")).map((line) => line.slice(6)).join("\n");
+          if (name === "heartbeat") HttpEventSource.heartbeatCount += 1;
           if (name && data) this.dispatchEvent(new MessageEvent(name, { data }));
         }
       }
@@ -53,10 +55,17 @@ class HttpEventSource extends EventTarget {
   }
 }
 
-it("detects a SIGSTOP half-open server and recovers pending state after SIGCONT", async () => {
+it.skipIf(process.platform === "win32")("detects a SIGSTOP half-open server and recovers pending state after SIGCONT", async () => {
+  let builtAt: number;
+  try {
+    builtAt = (await stat("packages/server/dist/routes/sseRoutes.js")).mtimeMs;
+    await stat("packages/server/dist/cli.js");
+    if (builtAt < (await stat("packages/server/src/routes/sseRoutes.ts")).mtimeMs) throw new Error("Stale SSE build");
+  } catch (error) {
+    throw new Error("State-liveness integration requires fresh server dist. Run npm run build before this test.", { cause: error });
+  }
   const stateDir = await mkdtemp(join(tmpdir(), "postbox-liveness-"));
-  const builtAt = (await stat("packages/server/dist/routes/sseRoutes.js")).mtimeMs;
-  expect(builtAt).toBeGreaterThanOrEqual((await stat("packages/server/src/routes/sseRoutes.ts")).mtimeMs);
+  HttpEventSource.heartbeatCount = 0;
   const launchedAt = Date.now();
   expect(launchedAt).toBeGreaterThanOrEqual(builtAt);
   const child = spawn(process.execPath, [
@@ -112,6 +121,9 @@ it("detects a SIGSTOP half-open server and recovers pending state after SIGCONT"
     const draft = store.questionDraft(store.selectedRequest!);
     draft.selected = ["yes"];
     draft.note = "Kept through host sleep";
+    // Prove this subscription supports named heartbeats before testing their loss.
+    // A client connected to an older server instead probes health before classifying it.
+    await vi.waitFor(() => expect(HttpEventSource.heartbeatCount).toBeGreaterThan(0), { timeout: 20_000 });
     const pausedAt = Date.now();
     child.kill("SIGSTOP");
     await vi.waitFor(() => expect(store.connection.status).toBe("unavailable"), { timeout: 49_000, interval: 100 });
@@ -139,4 +151,4 @@ it("detects a SIGSTOP half-open server and recovers pending state after SIGCONT"
     expect(() => process.kill(child.pid!, 0)).toThrow();
     await rm(stateDir, { recursive: true, force: true });
   }
-}, 75_000);
+}, 95_000);

@@ -28,6 +28,7 @@ const serial = [
   "packages/server/test/packageDocs.test.ts",
   "packages/server/test/shippedAsyncWorkflowAcceptance.test.ts",
   "apps/androidScaffold.test.ts",
+  "apps/web/test/stateLiveness.test.ts",
 ];
 for (const file of serial)
   if (!files.includes(file))

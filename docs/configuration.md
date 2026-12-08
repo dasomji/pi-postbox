@@ -187,7 +187,7 @@ Useful endpoints for wrappers and manual checks:
 
 - `GET /healthz` — server health, authoritative profile/instance identity, build id, uptime, and protocol version.
 - `GET /api/state` — current sessions and ask request state snapshot.
-- `GET /api/state/events` — SSE stream of validated state snapshots.
+- `GET /api/state/events` — SSE stream with validated snapshots under `event: state` and `heartbeat` events every 15 seconds. Consumers must filter on `event: state` when reading snapshots.
 - `GET /api/requests?status=pending` — request list, optionally filtered by status.
 - `GET /api/history` — terminal decision history.
 

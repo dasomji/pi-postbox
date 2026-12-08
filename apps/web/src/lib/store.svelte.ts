@@ -360,6 +360,7 @@ export class PostboxStore {
     let fallbackTimer: ReturnType<typeof setInterval> | undefined;
     let events: EventSource | undefined;
     let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelLegacyProbe: (() => void) | undefined;
     let polling = false;
     const startupAbort = new AbortController();
     let recoveryAbort: AbortController | undefined;
@@ -463,10 +464,18 @@ export class PostboxStore {
         startPollingFallback();
       } else if (!events || events.readyState === 2) {
         deferredLiveState = undefined;
+        cancelLegacyProbe?.();
         const source = new EventSource("/api/state/events");
         events = source;
+        let receivedState = false;
+        let sawHeartbeat = false;
+        let legacy = false;
+        let observation = 0;
+        let initialStateDeadline = Date.now() + LIVE_STATE_TIMEOUT_MS;
         const streamError = () => {
           if (cancelled || events !== source) return;
+          ++observation;
+          cancelLegacyProbe?.();
           clearTimeout(watchdogTimer);
           deferredLiveState = undefined;
           this.lastHealth = undefined;
@@ -474,22 +483,71 @@ export class PostboxStore {
           this.syncing = true;
           startPollingFallback();
         };
+        const probeLegacyServer = async (observed: number) => {
+          const controller = new AbortController();
+          let rejectProbe!: (error: unknown) => void;
+          const deadline = new Promise<never>((_resolve, reject) => { rejectProbe = reject; });
+          const timeout = setTimeout(() => {
+            const error = new DOMException("Stream liveness check timed out", "TimeoutError");
+            controller.abort(error);
+            rejectProbe(error);
+          }, 4_000);
+          const cancel = () => {
+            clearTimeout(timeout);
+            controller.abort();
+            rejectProbe(controller.signal.reason);
+          };
+          cancelLegacyProbe = cancel;
+          try {
+            // Old servers send only SSE comments, which EventSource cannot expose.
+            // Probe without changing Connected or disabling delivery. Bound the whole
+            // health response, including hung bodies and transports ignoring abort.
+            await Promise.race([fetchHealth(controller.signal), deadline]);
+            if (!cancelled && events === source && observation === observed && !sawHeartbeat) legacy = true;
+          } catch {
+            if (!cancelled && events === source && observation === observed) {
+              source.close();
+              streamError();
+            }
+          } finally {
+            clearTimeout(timeout);
+            if (cancelLegacyProbe === cancel) cancelLegacyProbe = undefined;
+          }
+        };
         const observeActivity = () => {
           if (cancelled || events !== source) return;
+          const observed = ++observation;
+          cancelLegacyProbe?.();
           clearTimeout(watchdogTimer);
-          // Three missed 15-second heartbeats also catch silently half-open streams.
-          // Closing forces a new subscription (and fresh state) after health recovers.
+          if (legacy && receivedState) return;
+          // Heartbeats must not extend the initial state bootstrap bound.
+          const delay = receivedState ? LIVE_STATE_TIMEOUT_MS : Math.max(0, initialStateDeadline - Date.now());
           watchdogTimer = setTimeout(() => {
-            if (cancelled || events !== source) return;
-            source.close();
-            streamError();
-          }, LIVE_STATE_TIMEOUT_MS);
+            if (cancelled || events !== source || observation !== observed) return;
+            if (receivedState && !sawHeartbeat) {
+              void probeLegacyServer(observed);
+            } else {
+              source.close();
+              streamError();
+            }
+          }, delay);
         };
-        observeActivity(); // Bound even a subscription that never opens/delivers state.
-        source.addEventListener("open", observeActivity);
-        source.addEventListener("heartbeat", observeActivity);
+        observeActivity();
+        source.addEventListener("open", () => {
+          receivedState = false;
+          sawHeartbeat = false;
+          legacy = false;
+          initialStateDeadline = Date.now() + LIVE_STATE_TIMEOUT_MS;
+          observeActivity();
+        });
+        source.addEventListener("heartbeat", () => {
+          sawHeartbeat = true;
+          legacy = false;
+          observeActivity();
+        });
         source.addEventListener("state", (event) => {
           if (cancelled || events !== source) return;
+          receivedState = true;
           observeActivity();
           const data = String((event as MessageEvent).data);
           if (!this.lastHealth) deferredLiveState = { data, sequence: ++this.snapshotSequence };
@@ -532,6 +590,7 @@ export class PostboxStore {
       startupAbort.abort();
       recoveryAbort?.abort();
       events?.close();
+      cancelLegacyProbe?.();
       clearTimeout(watchdogTimer);
       if (fallbackTimer) clearInterval(fallbackTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);

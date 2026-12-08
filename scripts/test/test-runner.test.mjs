@@ -34,6 +34,7 @@ test("npm test runs ordinary files once and serializes every packaging/smoke fil
       "packages/server/test/packageDocs.test.ts",
       "packages/server/test/shippedAsyncWorkflowAcceptance.test.ts",
       "apps/androidScaffold.test.ts",
+      "apps/web/test/stateLiveness.test.ts",
     ]) {
       mkdirSync(dirname(join(root, name)), { recursive: true });
       const serial = name !== "ordinary.test.ts";
@@ -53,7 +54,7 @@ test("npm test runs ordinary files once and serializes every packaging/smoke fil
     assert.equal(p.status, 0, p.stdout + p.stderr);
     const stdout = stripVTControlCharacters(p.stdout);
     assert.match(stdout, /1 passed \(1\)/);
-    assert.match(stdout, /3 passed \(3\)/);
+    assert.match(stdout, /4 passed \(4\)/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
