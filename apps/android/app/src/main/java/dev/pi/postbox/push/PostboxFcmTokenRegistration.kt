@@ -26,6 +26,7 @@ object PostboxFcmTokenRegistration {
         registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(client = boundedPushHttpClient()),
         onProtocolMismatch: (ProtocolMismatch) -> Unit = {}
     ) {
+        FcmUnregistrationQueue(context).cancelConfigured(listOf(dev.pi.postbox.server.ConfiguredServer(baseUrl)))
         if (FirebaseApp.getApps(context.applicationContext).isEmpty()) return
 
         FirebaseMessaging.getInstance().token
@@ -51,7 +52,9 @@ object PostboxFcmTokenRegistration {
                     while (kotlinx.coroutines.currentCoroutineContext().isActive) {
                         queue.cancelConfigured(dev.pi.postbox.server.SharedPreferencesServerListStore(context.applicationContext).load())
                         if (queue.entries().isEmpty()) break
-                        queue.retry(token)
+                        queue.retry(token, configuredServers = {
+                            dev.pi.postbox.server.SharedPreferencesServerListStore(context.applicationContext).load().mapTo(hashSetOf()) { it.id }
+                        })
                         val next = queue.entries().minOfOrNull { it.retryAt } ?: break
                         kotlinx.coroutines.delay((next - System.currentTimeMillis()).coerceIn(1_000, 300_000))
                     }
@@ -72,8 +75,10 @@ object PostboxFcmTokenRegistration {
     ) {
         scope.launch {
             runCatching {
-                boundedPushProtocolClient(baseUrl).fetchHealth()
-                registrar.register(baseUrl, token)
+                FcmEndpointOperations.run(baseUrl) {
+                    boundedPushProtocolClient(baseUrl).fetchHealth()
+                    registrar.register(baseUrl, token)
+                }
             }
                 .onFailure { error ->
                     if (error is PostboxProtocolMismatchException) {

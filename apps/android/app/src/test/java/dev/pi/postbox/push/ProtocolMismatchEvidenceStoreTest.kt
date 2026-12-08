@@ -31,4 +31,21 @@ class ProtocolMismatchEvidenceStoreTest {
         assertNull(reopened.load(opaqueNotificationKey(a.id)))
         assertNotNull(reopened.load(opaqueNotificationKey(b.id)))
     }
+    @Test fun `healthy recovery rearms an identical mismatch and unchanged retries avoid disk writes`() {
+        val prefs = MemoryPreferences()
+        val server = ConfiguredServer("https://mac.example/")
+        val store = ProtocolMismatchEvidenceStore(prefs.preferences)
+        store.save(server, mismatch("9.9.9")); store.markNotified(server.id)
+        val writes = prefs.writes
+        repeat(10) { store.save(server, mismatch("9.9.9")) }
+        assertEquals(writes, prefs.writes)
+        store.markCompatible(server.id)
+        assertFalse(store.shouldNotify(server.id))
+        val compatibleWrites = prefs.writes
+        store.markCompatible(server.id)
+        assertEquals(compatibleWrites, prefs.writes)
+        store.save(server, mismatch("9.9.9"))
+        assertTrue(store.shouldNotify(server.id))
+        assertFalse(store.load(opaqueNotificationKey(server.id))!!.compatible)
+    }
 }

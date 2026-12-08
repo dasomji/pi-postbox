@@ -81,7 +81,7 @@ class ServerRecoveryTest {
         storage.throwReads = true
         assertTrue(store.load().isEmpty())
     }
-    @Test fun `server instance identity rejects aliases even for migrated entries lacking cached identity`() {
+    @Test fun `server instance identity rejects aliases even for migrated entries lacking cached identity`() = kotlinx.coroutines.runBlocking {
         val candidate = HealthVerificationResult.Valid("https://alias.example/", "pi-postbox", "1", "1", "build", "instance-a")
         val existing = ConfiguredServer("https://original.example/", "Mac")
         val verifier = object : PostboxHealthVerifier {

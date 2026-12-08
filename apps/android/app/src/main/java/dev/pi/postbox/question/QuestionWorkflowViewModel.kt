@@ -82,6 +82,7 @@ class QuestionWorkflowViewModel(
 
     private var latestSnapshot: StateSnapshot? = null
     private var streamJob: Job? = null
+    private var navigationRevision = 0L
     private var started = false
     private var questionChatForeground = false
     private val questionChatShell = QuestionChatWorkspaceShell()
@@ -108,7 +109,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun start(questionChatForeground: Boolean = true) {
-        if (started || state.protocolMismatch != null) return
+        if (started || (!recoverProtocolMismatch && state.protocolMismatch != null)) return
         started = true
         observationActive = true
         this.questionChatForeground = questionChatForeground
@@ -161,6 +162,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun showQueue() {
+        navigationRevision++
         state = state.copy(
             navigationSelection = QuestionNavigationSelection.Queue,
             terminalMessage = null
@@ -236,7 +238,13 @@ class QuestionWorkflowViewModel(
     }
 
     fun refreshQuestions() {
-        if (state.protocolMismatch != null) return
+        if (state.protocolMismatch != null) {
+            if (recoverProtocolMismatch) {
+                if (!started) start(questionChatForeground)
+                else { stateStream.close(); stateStream.start() }
+            }
+            return
+        }
         if (state.isRefreshing) return
         state = state.copy(
             isRefreshing = true,
@@ -253,6 +261,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun selectProject(projectId: String) {
+        navigationRevision++
         if (state.sessions.none { it.projectId == projectId }) return
         state = state.copy(
             navigationSelection = QuestionNavigationSelection.Project(projectId),
@@ -261,6 +270,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun selectSession(sessionId: String) {
+        navigationRevision++
         if (state.sessions.none { it.sessionId == sessionId }) return
         state = state.copy(
             navigationSelection = QuestionNavigationSelection.Session(sessionId),
@@ -269,6 +279,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun selectQuestion(requestId: String) {
+        navigationRevision++
         val snapshot = latestSnapshot ?: return
         val request = snapshot.requests.firstOrNull { it.requestId == requestId } ?: return
         val key = QuestionDraftKey(state.baseUrl, requestId)
@@ -412,11 +423,12 @@ class QuestionWorkflowViewModel(
         }
     }
 
-    fun submitAnswer(note: String? = null) {
+    fun submitAnswer(note: String? = null, onAccepted: (String) -> Unit = onAnswerSubmitted) {
         if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         val visible = state.visibleQuestion ?: return
         if (visible.isSubmitting || !visible.canSubmit) return
+        val submittedNavigationRevision = navigationRevision
 
         state = state.copy(
             visibleQuestion = visible.copy(isSubmitting = true, submissionError = null).withSubmitState()
@@ -432,11 +444,13 @@ class QuestionWorkflowViewModel(
                     )
                 )
                 deleteDraft(visible.requestId)
-                refreshState(
-                    previousVisible = visible.copy(draftPersistenceError = null),
-                    preferFirstPending = true
-                )
-                onAnswerSubmitted(visible.requestId)
+                val navigationUnchanged = submittedNavigationRevision == navigationRevision
+                if (navigationUnchanged) {
+                    refreshState(previousVisible = visible.copy(draftPersistenceError = null), preferFirstPending = true)
+                } else {
+                    refreshState(previousVisible = state.visibleQuestion)
+                }
+                if (submittedNavigationRevision == navigationRevision) onAccepted(visible.requestId)
             } catch (exception: PostboxProtocolMismatchException) {
                 hardBlockForMismatch(exception.mismatch)
             } catch (_: PostboxStaleRevisionException) {
@@ -567,17 +581,19 @@ class QuestionWorkflowViewModel(
         terminalState: QuestionTerminalState? = null,
         terminalMessage: QuestionTerminalMessage? = null
     ) {
+        val refreshNavigationRevision = navigationRevision
         state = state.copy(isLoading = latestSnapshot == null, errorMessage = null)
         try {
             val snapshot = protocolClient.fetchState()
             hasAuthoritativeSnapshot = true
+            val navigationUnchanged = navigationRevision == refreshNavigationRevision
             applySnapshot(
                 snapshot = snapshot,
-                previousVisible = previousVisible,
-                preferFirstPending = preferFirstPending,
-                forceVisibleRequestId = forceVisibleRequestId,
-                forcedTerminalState = terminalState,
-                terminalMessage = terminalMessage,
+                previousVisible = if (navigationUnchanged) previousVisible else state.visibleQuestion,
+                preferFirstPending = preferFirstPending && navigationUnchanged,
+                forceVisibleRequestId = forceVisibleRequestId.takeIf { navigationUnchanged },
+                forcedTerminalState = terminalState.takeIf { navigationUnchanged },
+                terminalMessage = if (navigationUnchanged) terminalMessage else state.terminalMessage,
                 connectionState = QuestionConnectionState.CONNECTED,
                 connectionMessage = null
             )

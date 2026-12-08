@@ -39,22 +39,25 @@ interface ServerListStore {
 class SharedPreferencesServerListStore(private val preferences: SharedPreferences) : ServerListStore {
     constructor(context: Context) : this(context.getSharedPreferences("postbox_server", Context.MODE_PRIVATE))
 
-    @Synchronized
-    override fun load(): List<ConfiguredServer> {
+    override fun load(): List<ConfiguredServer> = synchronized(ServerConfigurationLock.lock) {
         val stored = runCatching { preferences.getString("verified_servers", null) }.onFailure { logStorageFailure() }.getOrNull()
+        var migrationCanPersist = stored == null
         if (stored != null) {
             runCatching { Json.decodeFromString(ListSerializer(ConfiguredServer.serializer()), stored) }
                 .onSuccess { return it.filter { server -> validSavedUrl(server.baseUrl) }.distinctBy { server -> server.id } }
-                .onFailure { logStorageFailure() }
+                .onFailure {
+                    logStorageFailure()
+                    // Preserve corrupt bytes before any migration/write so recovery remains possible.
+                    migrationCanPersist = runCatching { preferences.edit().putString("verified_servers_corrupt_backup", stored).commit() }.getOrDefault(false)
+                }
         }
         val legacy = runCatching { preferences.getString("verified_server_url", null) }.onFailure { logStorageFailure() }.getOrNull()
         val migrated = migrateLegacyServer(legacy?.takeIf(::validSavedUrl))
-        save(migrated)
+        if (migrationCanPersist && (stored == null || migrated.isNotEmpty())) save(migrated)
         return migrated
     }
 
-    @Synchronized
-    override fun save(servers: List<ConfiguredServer>) {
+    override fun save(servers: List<ConfiguredServer>): Unit = synchronized(ServerConfigurationLock.lock) {
         val saved = runCatching { preferences.edit().putString("verified_servers", Json.encodeToString(
             ListSerializer(ConfiguredServer.serializer()), servers.distinctBy { it.id }
         )).commit() }.getOrDefault(false)

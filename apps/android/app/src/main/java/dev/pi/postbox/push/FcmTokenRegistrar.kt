@@ -1,5 +1,6 @@
 package dev.pi.postbox.push
 
+import dev.pi.postbox.protocol.awaitBody
 import dev.pi.postbox.protocol.JSON_MEDIA_TYPE
 import dev.pi.postbox.protocol.PostboxProtocolHttpException
 import dev.pi.postbox.protocol.defaultProtocolHttpClient
@@ -47,8 +48,8 @@ class OkHttpFcmTokenRegistrar(
         val request = (if (delete) builder.delete(body.toRequestBody(JSON_MEDIA_TYPE))
             else builder.post(body.toRequestBody(JSON_MEDIA_TYPE))).build()
 
-        client.newCall(request).execute().use { response ->
-            val responseBody = response.body?.string().orEmpty()
+        client.awaitBody(request).let { response ->
+            val responseBody = response.body
             if (responseBody.isBlank()) {
                 compatibilityGate.requireCompatibleHttpResponse(
                     statusCode = response.code,
@@ -78,8 +79,10 @@ suspend fun registerTokenWithServers(
 ) = kotlinx.coroutines.supervisorScope {
     servers.map { server ->
         async { runCatching {
-            boundedPushProtocolClient(server.baseUrl).fetchHealth()
-            registrar.register(server.baseUrl, token)
+            FcmEndpointOperations.run(server.baseUrl) {
+                boundedPushProtocolClient(server.baseUrl).fetchHealth()
+                registrar.register(server.baseUrl, token)
+            }
         } }
     }.forEach { it.await() }
 }

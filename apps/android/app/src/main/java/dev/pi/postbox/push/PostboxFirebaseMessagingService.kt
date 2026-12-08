@@ -16,6 +16,7 @@ class PostboxFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val servers = dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load()
         val notifier = AndroidPendingQuestionNotifier(applicationContext)
+        notifier.pruneConfiguredServers()
         // Current wire payloads do not identify their server. Never guess based on requestId:
         // fetch each verified endpoint and reconcile only its own authoritative state.
         kotlinx.coroutines.runBlocking {

@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
         notificationPermissionState = notificationPermissionController.currentState()
         openQuestionRequestId = intent.postboxNotificationRequestId()
         openMismatchKey = intent.getStringExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY)
+        AndroidPendingQuestionNotifier(applicationContext).pruneConfiguredServers()
         PostboxFcmTokenRegistration.retryUnregistrations(applicationContext)
 
         setContent {
@@ -177,6 +178,9 @@ private fun PostboxApp(
                     },
                     onServersChanged = { updated ->
                         serverStore.save(updated)
+                        updated.filter { added -> servers.none { it.id == added.id } }.forEach {
+                            PostboxFcmTokenRegistration.registerIfAvailable(appContext, it.baseUrl)
+                        }
                         val removed = servers.filter { old -> updated.none { it.id == old.id } }
                         removed.forEach { old ->
                             AndroidPendingQuestionNotifier(appContext).removeServer(old)
@@ -421,7 +425,7 @@ private fun ConnectedQuestionWorkflow(
         onToggleOption = workflowViewModel::toggleOption,
         onNoteChanged = workflowViewModel::updateNote,
         onRetryDraftSave = workflowViewModel::retryDraftSave,
-        onSubmitAnswer = workflowViewModel::submitAnswer,
+        onSubmitAnswer = inbox::submitAnswer,
         onCancelQuestion = workflowViewModel::cancelQuestion,
         onDismissQuestion = inbox::dismissQuestion,
         onEditServerUrl = { settingsOpen = true },

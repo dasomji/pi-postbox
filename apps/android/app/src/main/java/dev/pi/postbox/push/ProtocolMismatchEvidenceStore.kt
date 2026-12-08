@@ -19,7 +19,8 @@ internal data class ServerMismatchEvidence(
     val source: String,
     val reason: String,
     val observedAt: String,
-    val notifiedFingerprint: String? = null
+    val notifiedFingerprint: String? = null,
+    val compatible: Boolean = false
 ) {
     val fingerprint get() = "$supported|$received|$reason"
     fun mismatch() = ProtocolMismatch(supported, received, ProtocolMessageSource.valueOf(source),
@@ -33,6 +34,8 @@ internal class ProtocolMismatchEvidenceStore(private val preferences: SharedPref
     fun save(server: ConfiguredServer, mismatch: ProtocolMismatch) = synchronized(lock) {
         val key = opaqueNotificationKey(server.id)
         val previous = load(key)
+        if (previous != null && !previous.compatible && previous.server == server && previous.supported == mismatch.supportedVersion &&
+            previous.received == mismatch.receivedVersion && previous.source == mismatch.source.name && previous.reason == mismatch.reason.name) return@synchronized
         val evidence = ServerMismatchEvidence(server, mismatch.supportedVersion, mismatch.receivedVersion,
             mismatch.source.name, mismatch.reason.name, mismatch.observedAt.toString(), previous?.notifiedFingerprint)
         runCatching { preferences.edit().putString(key, Json.encodeToString(ServerMismatchEvidence.serializer(), evidence)).commit() }
@@ -44,13 +47,32 @@ internal class ProtocolMismatchEvidenceStore(private val preferences: SharedPref
         }.getOrNull()
     }
     fun shouldNotify(serverId: String): Boolean = load(opaqueNotificationKey(serverId))?.let {
-        it.fingerprint != it.notifiedFingerprint
+        !it.compatible && it.fingerprint != it.notifiedFingerprint
     } ?: false
     fun markNotified(serverId: String) = synchronized(lock) {
         val key = opaqueNotificationKey(serverId)
         load(key)?.let { evidence ->
             runCatching { preferences.edit().putString(key, Json.encodeToString(ServerMismatchEvidence.serializer(),
                 evidence.copy(notifiedFingerprint = evidence.fingerprint))).commit() }
+        }
+        Unit
+    }
+    fun markCompatible(serverId: String) = synchronized(lock) {
+        val key = opaqueNotificationKey(serverId)
+        load(key)?.takeIf { !it.compatible }?.let { evidence ->
+            runCatching { preferences.edit().putString(key, Json.encodeToString(ServerMismatchEvidence.serializer(),
+                evidence.copy(notifiedFingerprint = null, compatible = true))).commit() }
+        }
+        Unit
+    }
+    fun prune(configuredKeys: Set<String>) = synchronized(lock) {
+        runCatching {
+            val orphans = preferences.all.keys.filterNot { it in configuredKeys }
+            if (orphans.isNotEmpty()) {
+                val editor = preferences.edit()
+                orphans.forEach(editor::remove)
+                editor.commit()
+            }
         }
         Unit
     }

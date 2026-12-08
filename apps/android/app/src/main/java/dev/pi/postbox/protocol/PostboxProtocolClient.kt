@@ -57,8 +57,8 @@ class OkHttpPostboxProtocolClient(
             .get()
             .build()
 
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
+        client.awaitBody(request).let { response ->
+            val body = response.body
             val decodedBody = compatibilityGate.decodeHttpResponse(
                 rawMessage = body,
                 statusCode = response.code,
@@ -79,8 +79,8 @@ class OkHttpPostboxProtocolClient(
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        client.newCall(request).execute().use { response ->
-            val responseBody = response.body?.string().orEmpty()
+        client.awaitBody(request).let { response ->
+            val responseBody = response.body
             val decodedBody = compatibilityGate.decodeHttpResponse(
                 rawMessage = responseBody,
                 statusCode = response.code,

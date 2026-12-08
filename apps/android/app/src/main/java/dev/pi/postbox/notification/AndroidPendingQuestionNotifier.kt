@@ -50,6 +50,15 @@ class AndroidPendingQuestionNotifier(
         }
     }
 
+    fun pruneConfiguredServers() = synchronized(PendingNotificationLedger.lock) {
+        reconcilePendingRequests(PendingNotificationLedger.forContext(context).replace(null, emptySet()))
+        val configured = dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().mapTo(hashSetOf()) { opaqueNotificationKey(it.id) }
+        notificationManager.activeNotifications.filter { notification ->
+            notification.tag?.startsWith("mismatch:") == true && notification.tag.removePrefix("mismatch:") !in configured
+        }.forEach { notificationManager.cancel(it.tag, it.id) }
+        dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context).prune(configured)
+    }
+
     fun removeServer(server: dev.pi.postbox.server.ConfiguredServer) {
         reconcileServer(server, emptySet())
         cancelProtocolMismatch(server.id)
@@ -62,6 +71,9 @@ class AndroidPendingQuestionNotifier(
 
     @SuppressLint("MissingPermission")
     fun post(notification: PendingQuestionNotification) {
+        synchronized(PendingNotificationLedger.lock) {
+        val source = dev.pi.postbox.server.ServerQuestionKey.decode(notification.requestId)?.serverId
+        if (source != null && dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().none { it.id == source }) return
         if (!permissionController.currentState().toAvailability().canPostNotifications) return
 
         ensureChannel()
@@ -84,14 +96,18 @@ class AndroidPendingQuestionNotifier(
         } catch (_: SecurityException) {
             // Permission can be revoked between the preflight check and notify(); keep the question workflow usable.
         }
+        }
     }
 
     fun cancelProtocolMismatch(serverId: String) {
+        dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context).markCompatible(serverId)
         notificationManager.cancel("mismatch:${opaqueNotificationKey(serverId)}", PROTOCOL_MISMATCH_NOTIFICATION_ID)
     }
 
     @SuppressLint("MissingPermission")
     fun postProtocolMismatch(server: dev.pi.postbox.server.ConfiguredServer, mismatch: ProtocolMismatch) {
+        synchronized(PendingNotificationLedger.lock) {
+        if (dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().none { it.id == server.id }) return
         synchronized(MISMATCH_NOTIFICATION_LOCK) {
             val evidence = dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context)
             evidence.save(server, mismatch)
@@ -127,6 +143,7 @@ class AndroidPendingQuestionNotifier(
             } catch (_: SecurityException) {
                 // Notification permission can change between preflight and posting.
             }
+        }
         }
     }
 

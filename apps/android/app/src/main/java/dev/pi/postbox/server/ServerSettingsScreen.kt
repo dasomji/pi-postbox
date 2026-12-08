@@ -9,6 +9,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.pi.postbox.onboarding.*
 import dev.pi.postbox.protocol.ProtocolMismatchNotice
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,7 +77,7 @@ fun ServerSettingsScreen(
                     val (result, duplicate) = withContext(Dispatchers.IO) {
                         val verifier = OkHttpPostboxHealthVerifier()
                         val verified = verifier.verify(normalized.baseUrl)
-                        verified to (verified as? HealthVerificationResult.Valid)?.let { findDuplicateServer(it, servers, verifier) }
+                        verified to (verified as? HealthVerificationResult.Valid)?.let { findDuplicateServer(it, servers) }
                     }
                     checking = false
                     mismatch = (result as? HealthVerificationResult.IncompatibleProtocol)?.mismatch
@@ -91,14 +95,21 @@ fun ServerSettingsScreen(
     }
 }
 
-internal fun findDuplicateServer(
+internal suspend fun findDuplicateServer(
     candidate: HealthVerificationResult.Valid,
     servers: List<ConfiguredServer>,
-    verifier: PostboxHealthVerifier
-): ConfiguredServer? {
-    val instanceId = candidate.instanceId ?: return null
-    return servers.firstOrNull { server ->
-        server.instanceId == instanceId ||
-            (verifier.verify(server.baseUrl) as? HealthVerificationResult.Valid)?.instanceId == instanceId
-    }
+    verifier: PostboxHealthVerifier = OkHttpPostboxHealthVerifier(client = okhttp3.OkHttpClient.Builder()
+        .connectTimeout(1, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(1, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(1_200, java.util.concurrent.TimeUnit.MILLISECONDS).build()),
+    timeoutMs: Long = 1_500,
+    probe: suspend (String) -> HealthVerificationResult = { url -> withContext(Dispatchers.IO) { verifier.verify(url) } }
+): ConfiguredServer? = supervisorScope {
+    val instanceId = candidate.instanceId ?: return@supervisorScope null
+    servers.map { server -> async {
+        val live = withTimeoutOrNull(timeoutMs) { probe(server.baseUrl) }
+        // A live instance overrides stale cached identity; the cache is only an offline fallback.
+        val identity = if (live is HealthVerificationResult.Valid) live.instanceId else server.instanceId
+        server.takeIf { identity == instanceId }
+    } }.awaitAll().firstOrNull { it != null }
 }

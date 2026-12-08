@@ -46,6 +46,24 @@ class PostboxFirebaseMessagingServiceTest {
         } finally { slow.shutdown(); fast.shutdown() }
     }
 
+    @Test fun `deadline cancels socket reads after headers without waiting for call timeout`() = runBlocking {
+        val slow = MockWebServer(); val fast = MockWebServer(); slow.start(); fast.start()
+        try {
+            slow.enqueue(response(health()).throttleBody(1, 100, TimeUnit.MILLISECONDS))
+            ready(fast)
+            val a = ConfiguredServer(slow.url("/").toString()); val b = ConfiguredServer(fast.url("/").toString())
+            val created = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val began = System.nanoTime()
+            reconcileMultiServerPush(listOf(a, b), mapOf("type" to TYPE_ASK_CREATED, "requestId" to "same"),
+                clientFactory = { url -> OkHttpPostboxProtocolClient(url, boundedPushHttpClient().newBuilder()
+                    .readTimeout(30, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()) },
+                serverTimeoutMs = 300, onSnapshot = { _, _ -> }, onCreated = { source, _ -> created += source.id })
+            assertEquals(listOf(b.id), created)
+            assertTrue("Cancellation must stop body I/O rather than wait 30 seconds", (System.nanoTime() - began) / 1_000_000 < 1_500)
+            assertEquals("/healthz", slow.takeRequest(1, TimeUnit.SECONDS)!!.path)
+        } finally { slow.shutdown(); fast.shutdown() }
+    }
+
     @Test fun `per-server deadline cancels suspended peer without suppressing a healthy source`() = runBlocking {
         val fast = MockWebServer(); fast.start()
         try {
@@ -92,7 +110,7 @@ class PostboxFirebaseMessagingServiceTest {
         val server = MockWebServer(); server.start()
         try {
             val a = ConfiguredServer(server.url("/").toString()); val b = ConfiguredServer("https://offline.example/")
-            val ledger = PendingNotificationLedger(MemoryPreferences().preferences)
+            val ledger = PendingNotificationLedger(MemoryPreferences().preferences) { setOf(a.id, b.id) }
             ledger.replace(a.id, setOf("same")); ledger.replace(b.id, setOf("same"))
             repeat(2) {
                 ready(server, pending = false)

@@ -10,6 +10,7 @@ class UnifiedQuestionInbox(initialWorkflows: List<Pair<ConfiguredServer, Questio
     var workflows by mutableStateOf(initialWorkflows)
         private set
     private var active = false
+    private var navigationRevision = 0L
     fun updateServers(
         servers: List<ConfiguredServer>,
         create: (ConfiguredServer) -> QuestionWorkflowViewModel,
@@ -73,6 +74,7 @@ class UnifiedQuestionInbox(initialWorkflows: List<Pair<ConfiguredServer, Questio
     }
 
     fun selectQuestion(key: String) {
+        navigationRevision++
         val decoded = ServerQuestionKey.decode(key) ?: return
         val target = workflows.firstOrNull { it.first.id == decoded.serverId } ?: return
         if (selectedServerId != decoded.serverId) selectedWorkflow?.setQuestionChatForeground(false)
@@ -82,6 +84,7 @@ class UnifiedQuestionInbox(initialWorkflows: List<Pair<ConfiguredServer, Questio
         target.second.setQuestionChatForeground(true)
     }
     fun openNotification(key: String) {
+        navigationRevision++
         val decoded = ServerQuestionKey.decode(key)
             ?: workflows.singleOrNull()?.let { ServerQuestionKey(it.first.id, key) } ?: return
         val target = workflows.firstOrNull { it.first.id == decoded.serverId } ?: return
@@ -91,14 +94,22 @@ class UnifiedQuestionInbox(initialWorkflows: List<Pair<ConfiguredServer, Questio
         target.second.openQuestionFromNotification(decoded.requestId)
         target.second.setQuestionChatForeground(true)
     }
-    fun showQueue() { selection = QuestionNavigationSelection.Queue; selectedWorkflow?.setQuestionChatForeground(false) }
-    fun selectProject(id: String) { selection = QuestionNavigationSelection.Project(id); selectedWorkflow?.setQuestionChatForeground(false) }
-    fun selectSession(id: String) { selection = QuestionNavigationSelection.Session(id); selectedWorkflow?.setQuestionChatForeground(false) }
+    fun showQueue() { navigationRevision++; selection = QuestionNavigationSelection.Queue; selectedWorkflow?.setQuestionChatForeground(false) }
+    fun selectProject(id: String) { navigationRevision++; selection = QuestionNavigationSelection.Project(id); selectedWorkflow?.setQuestionChatForeground(false) }
+    fun selectSession(id: String) { navigationRevision++; selection = QuestionNavigationSelection.Session(id); selectedWorkflow?.setQuestionChatForeground(false) }
     fun dismissQuestion(key: String) {
         val decoded = ServerQuestionKey.decode(key) ?: return
         workflows.firstOrNull { it.first.id == decoded.serverId }?.second?.dismissQuestion(decoded.requestId)
     }
+    fun submitAnswer(note: String? = null) {
+        val server = selectedServer ?: return
+        val revision = navigationRevision
+        selectedWorkflow?.submitAnswer(note) { requestId ->
+            if (navigationRevision == revision) advanceAfterAnswer(server.key(requestId))
+        }
+    }
     fun advanceAfterAnswer(answeredKey: String? = null) {
+        if (answeredKey != null && selection != QuestionNavigationSelection.Question(answeredKey)) return
         state.pendingQuestions.firstOrNull { it.requestId != answeredKey }?.let { selectQuestion(it.requestId) } ?: showQueue()
     }
     fun refresh() = workflows.forEach { it.second.refreshQuestions() }

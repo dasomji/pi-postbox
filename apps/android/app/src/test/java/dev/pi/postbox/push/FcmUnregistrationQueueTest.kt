@@ -43,18 +43,50 @@ class FcmUnregistrationQueueTest {
         val transfer = java.io.File(root, "src/main/res/xml/data_extraction_rules.xml").readText()
         assertTrue(backup.contains("postbox_fcm_unregistrations.xml"))
         assertEquals(2, Regex("postbox_fcm_unregistrations.xml").findAll(transfer).count())
+        for (file in listOf("postbox_pending_notifications.xml", "postbox_server_protocol_mismatch.xml")) {
+            assertTrue(backup.contains(file))
+            assertEquals(2, Regex(Regex.escape(file)).findAll(transfer).count())
+        }
     }
 
     @Test fun `timed out peer remains queued while successful peer is removed and readded server cancels retry`() = runTest {
         val queue = FcmUnregistrationQueue(MemoryPreferences().preferences)
         queue.enqueue("https://sleeping.example/", "token")
         queue.enqueue("https://ready.example/", "token")
-        queue.retry("current", now = 1_000, timeoutMs = 100) { url, _ ->
+        queue.retry("current", now = 1_000, timeoutMs = 100, verifyHealth = {}) { url, _ ->
             if (url.contains("sleeping")) awaitCancellation()
         }
         assertEquals("https://sleeping.example/", queue.entries().single().baseUrl)
         assertEquals(2_000, queue.entries().single().retryAt)
         queue.cancelConfigured(listOf(ConfiguredServer("https://sleeping.example/")))
         assertTrue(queue.entries().isEmpty())
+    }
+    @Test fun `expired and exhausted deletions are discarded without network work`() = runTest {
+        val queue = FcmUnregistrationQueue(MemoryPreferences().preferences)
+        queue.enqueue("https://expired.example/", now = 1_000)
+        queue.retry("token", now = 1_000 + FcmUnregistrationQueue.MAX_AGE_MS, verifyHealth = { error("Expired") }) { _, _ -> error("Expired") }
+        assertTrue(queue.entries().isEmpty())
+        queue.enqueue("https://failed.example/", now = 1_000)
+        repeat(FcmUnregistrationQueue.MAX_ATTEMPTS + 1) { index ->
+            queue.retry("token", now = 1_000 + index * 300_000L, verifyHealth = {}) { _, _ -> throw java.io.IOException("offline") }
+        }
+        assertTrue(queue.entries().isEmpty())
+    }
+    @Test fun `readding during health skips DELETE and registration waits for any in-flight deletion`() = runTest {
+        val queue = FcmUnregistrationQueue(MemoryPreferences().preferences)
+        val configured = mutableSetOf<String>()
+        val url = "https://readded.example/"
+        queue.enqueue(url, now = 1_000)
+        queue.retry("token", now = 1_000, configuredServers = { configured }, verifyHealth = { configured.add(url) }) { _, _ -> error("Readded server must not be deleted") }
+        assertTrue(queue.entries().isEmpty())
+        val deleting = CompletableDeferred<Unit>(); val finishDelete = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+        val deletion = launch { FcmEndpointOperations.run(url) { deleting.complete(Unit); finishDelete.await(); events += "delete" } }
+        deleting.await()
+        val registration = launch { FcmEndpointOperations.run(url) { events += "register" } }
+        testScheduler.runCurrent()
+        assertTrue(events.isEmpty())
+        finishDelete.complete(Unit); deletion.join(); registration.join()
+        assertEquals(listOf("delete", "register"), events)
     }
 }

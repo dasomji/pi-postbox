@@ -99,7 +99,7 @@ class UnifiedQuestionInboxTest {
                 assertEquals("same-id", key.requestId)
                 assertTrue(key.serverId in setOf(a.id, b.id))
             }
-            val ledger = PendingNotificationLedger(dev.pi.postbox.testing.MemoryPreferences().preferences)
+            val ledger = PendingNotificationLedger(dev.pi.postbox.testing.MemoryPreferences().preferences) { setOf(a.id, b.id) }
             ledger.replace(a.id, setOf("same-id")); ledger.replace(b.id, setOf("same-id"))
             assertEquals(setOf(opaqueNotificationKey(b.key("same-id"))), ledger.replace(a.id, emptySet()))
             first.enqueue(response("").setResponseCode(204))

@@ -57,12 +57,14 @@ Android 0.6.0 (build 17) supports Postbox protocol 0.1.12 exactly. The app displ
 
 First-run onboarding verifies and adds the first server. Open **Settings → Servers**
 to verify and add more, edit optional display labels, re-verify a saved endpoint,
-remove a server, or open that server's shared Question Chat settings. After an answer, the app advances to the oldest pending Question across all servers. The unified
+remove a server, or open that server's shared Question Chat settings. After an answer, the app advances to the oldest pending Question across all servers
+unless you navigated elsewhere while submission was in flight. The unified
 inbox shows pending Questions from every server; labels (or host names) identify
 the source when several are configured. Each server has its own health check,
 state stream, reconnect loop and compatibility status. Failed health checks use
 exponential backoff with jitter (up to 30 seconds), including protocol mismatches;
-an upgraded server recovers automatically. The all-connected state stays quiet;
+an upgraded server recovers automatically, including after background/foreground
+transitions; refresh also rechecks an incompatible server. The all-connected state stays quiet;
 an offline Question explains the disabled controls beside Submit and Cancel. Compatible servers may use
 different application versions and build IDs.
 
@@ -72,7 +74,9 @@ readable without rewriting their keys. Removing the last server returns to onboa
 it does not resurrect the legacy URL. Changing an endpoint means removing it and
 adding its newly verified URL. Adding an alias of an already configured server
 is refused using the health response's instance ID, so alternate host names do
-not create duplicate queues.
+not create duplicate queues. Existing endpoints are probed concurrently with short
+timeouts; live identity overrides cached identity. A corrupt saved-list payload
+is preserved under a private recovery key before migration replaces it.
 
 While a Question's server is offline, Submit, Cancel and queue dismiss are disabled.
 The Question stays pending, its draft stays editable, and a fresh connected state
@@ -99,7 +103,8 @@ The native app does not reuse browser Web Push subscriptions. Two notification p
    fetches each server's authoritative state before posting or resolving notifications.
    A failed or incompatible server is isolated; its last known notifications remain
    until a fresh snapshot can reconcile them. Each lookup has bounded connect/read/call
-   timeouts and a per-server coroutine deadline; servers run concurrently and a
+   timeouts and an eight-second per-server deadline that cancels the underlying
+   socket call, including reads after response headers. Servers run concurrently and a
    healthy source posts immediately without waiting for a sleeping peer. This can delay a notification while
    its source is unreachable; the app never guesses a source from a request ID.
 
@@ -108,13 +113,19 @@ In addition to per-question notifications, every authoritative pending snapshot 
 Pending-notification state lives in private app storage independently of the
 summary channel. Disabling or dismissing the summary cannot erase another server's
 Question notifications. Summary extras and notification tags use opaque hashes,
-not server URLs. A per-server “Postbox update required” alert records protocol
-evidence and opens its details; unchanged evidence does not repeatedly alert.
+not server URLs. Each reconciliation atomically prunes servers no longer configured;
+late push snapshots cannot restore removed entries. Notification ledger and mismatch
+evidence preferences are excluded from backup and device transfer. A per-server “Postbox update required” alert records protocol
+evidence and opens its details; unchanged evidence does not repeatedly alert or rewrite storage. A healthy recovery
+rearms alerts if the same mismatch occurs again.
 
 All notification content is privacy-preserving and omits Question prompts. Notification IDs, deep links and the prefetch cache include server identity, so identical request IDs on two servers remain distinct. Removing a server stops its stream, clears its notifications/cache and queues its FCM token unregistration using the existing DELETE endpoint.
 Failed deletions persist privately and retry with bounded I/O and backoff (up to
 five minutes) while the process remains alive; subsequent app launches or push
-handling resume the queue. Token-bearing retry storage is excluded from backup.
+handling resume the queue. Entries expire after 100 attempts or seven days. The
+configured server list is rechecked immediately before deletion; re-adding a URL
+cancels its queued deletion and registration waits for any in-flight deletion to
+finish. Token-bearing retry storage is excluded from backup.
 
 Tapping a per-question notification reopens the app and selects that Question if it is still present in the latest observed state; tapping the summary opens the app.
 

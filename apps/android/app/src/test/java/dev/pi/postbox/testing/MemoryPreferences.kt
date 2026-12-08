@@ -5,6 +5,7 @@ import java.lang.reflect.Proxy
 
 internal class MemoryPreferences {
     val values = mutableMapOf<String, Any?>()
+    var writes = 0
     var failWrites = false
     var throwReads = false
     val preferences = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(SharedPreferences::class.java)) { _, method, args ->
@@ -27,6 +28,7 @@ internal class MemoryPreferences {
                 "remove" -> { pending.remove(args[0]); editor }
                 "clear" -> { pending.clear(); editor }
                 "commit", "apply" -> {
+                    writes++
                     if (!failWrites) { values.clear(); values.putAll(pending) }
                     if (method.name == "commit") !failWrites else null
                 }
