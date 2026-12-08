@@ -3,7 +3,7 @@
 Start with the [install guide](../../apps/android/README.md) and
 [verification contract](verify.md). The app is independent of npm release identity:
 read `versionName`/`versionCode` in `app/build.gradle.kts` and the protocol package
-before reporting compatibility. Currently those are Android **0.6.1 (18)** and
+before reporting compatibility. Currently those are Android **0.6.2 (19)** and
 protocol **0.1.12**. A root npm patch does not automatically bump the APK.
 
 ## Generated boundary and temporary Chat state
@@ -26,6 +26,26 @@ push hints against each server's fresh state, never infer source from a request 
 Notifications and prefetch caches must preserve peers when reconciling one server.
 An emulator uses `10.0.2.2` for the host; a real device needs its reachable Tailnet
 HTTPS URL. Loopback health is not proof of phone reachability.
+
+Each dashboard state subscription owns a monotonic 45-second liveness watchdog.
+Compatible `state` events, named `heartbeat` events and SSE comment lines reset
+activity; unknown named events do not. Keepalives cannot extend the initial-state
+deadline. Once either a heartbeat or comment has been observed, 45 seconds of silence
+cancels the subscription, including on legacy comment-only servers. If state has
+arrived but neither keepalive form has been observed, probe `/healthz` through the
+stream's own OkHttpClient with a four-second whole-response deadline. A healthy
+compatible response grants a three-minute grace period, then forces a reconnect;
+state events cannot extend that grace. A heartbeat or comment immediately restores
+the 45-second bound. Health success can use another socket/path and does not prove
+the old stream is alive; it must never exempt a silent subscription forever.
+Health/protocol versions alone do not advertise heartbeat support. The default
+client also sends HTTP/2 pings every 15 seconds. Timeout cancels only that server's OkHttp
+call and follows its reconnect path: Submit/Cancel stay disabled for that server,
+its pending Questions/drafts stay visible, and peers remain usable. Close/restart
+must cancel both watchdog and probe; late probes cannot change a new subscription.
+`StateStreamLivenessTest` uses virtual time, an injected monotonic clock and
+suspendable stream I/O, with no socket/port ordering or wall-clock sleeps. Subscribe
+to replay=1 status flows before `start()` using `CoroutineStart.UNDISPATCHED`.
 
 `questionchat/QuestionChatHttpClient.kt` and `QuestionChatEventTransport.kt` own
 cancellable bounded I/O. `QuestionChatOwner.kt` alone owns selected-question

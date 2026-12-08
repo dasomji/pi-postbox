@@ -51,7 +51,7 @@ https://postbox.your-tailnet.ts.net/
 
 The app verifies the server with `GET /healthz` before saving the URL. Keep the existing Tailnet-private trust model: do not expose the Postbox server publicly for this prototype.
 
-Android 0.6.1 (build 18) supports Postbox protocol 0.1.12 exactly. The app displays this identity before and after connection, rechecks saved endpoints, and blocks state, Answer, cancel, refresh, Question Chat, and push registration when the active endpoint reports missing or different protocol evidence. Regenerate the shared contract with `npm run generate:android-protocol-contract`; CI uses `npm run check:android-protocol-contract` plus Android unit/lint/assembly gates to reject drift.
+Android 0.6.2 (build 19) supports Postbox protocol 0.1.12 exactly. The app displays this identity before and after connection, rechecks saved endpoints, and blocks state, Answer, cancel, refresh, Question Chat, and push registration when the active endpoint reports missing or different protocol evidence. Regenerate the shared contract with `npm run generate:android-protocol-contract`; CI uses `npm run check:android-protocol-contract` plus Android unit/lint/assembly gates to reject drift.
 
 ## Multiple servers and offline decisions
 
@@ -160,3 +160,10 @@ Use the [glossary](../../GLOSSARY.md), [development guide](../../docs/agents/dev
 [Android gotchas](../../docs/agents/android.md) and [verification contract](../../docs/agents/verify.md).
 Android versionName/versionCode come from `app/build.gradle.kts`; the shared
 protocol package owns compatibility. The npm package version is independent.
+
+The dashboard stream detects 45 seconds without state, named SSE heartbeats or
+keepalive comments and reconnects that server independently. For servers sending
+neither keepalive form, a bounded health probe through the same HTTP client grants
+at most three minutes before reconnecting. During reconnect, pending Questions and
+answer drafts remain visible, while Submit/Cancel wait for fresh compatible state;
+other servers remain usable. See the [stream contract](../../docs/protocol.md).
