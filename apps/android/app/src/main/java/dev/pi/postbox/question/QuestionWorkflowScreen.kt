@@ -12,6 +12,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -148,10 +149,11 @@ fun QuestionWorkflowScreen(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
 
+    val drawerOpeningOrOpen = drawerState.isOpen || drawerState.targetValue == DrawerValue.Open
     BackHandler(
-        enabled = drawerState.isOpen || state.questionChat?.selectedTab == QuestionChatWorkspaceTab.CHAT,
+        enabled = drawerOpeningOrOpen || state.questionChat?.selectedTab == QuestionChatWorkspaceTab.CHAT,
         onBack = {
-            if (drawerState.isOpen) coroutineScope.launch { drawerState.close() }
+            if (drawerOpeningOrOpen) coroutineScope.launch { drawerState.close() }
             else onHandleBack()
         }
     )
@@ -183,7 +185,7 @@ fun QuestionWorkflowScreen(
                 drawerContainerColor = PostalColors.surface,
                 modifier = Modifier
                     .widthIn(max = 360.dp)
-                    .fillMaxWidth()
+                    .fillMaxWidth(0.85f)
                     .testTag("navigation-drawer")
             ) {
                 NavigationSidebar(
@@ -564,128 +566,135 @@ private fun NavigationSidebar(
         buildSidebarGroups(state.sessions, state.pendingQuestions, state.snapshotTimestamp)
     }
 
-    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).testTag("navigation-scroll")) {
-        val queueSelected = state.navigationSelection == QuestionNavigationSelection.Queue
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (queueSelected) PostalColors.attention.copy(alpha = 0.08f) else Color.Transparent)
-                .clickable(onClickLabel = "Show all open questions", onClick = onShowQueue)
-                .semantics { selected = queueSelected }
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            ConnectionStatusDot(state.connectionState)
-            Text(
-                text = "Pi Postbox",
-                fontFamily = PostalDisplayFontFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp,
-                color = PostalColors.attention,
-                modifier = Modifier.weight(1f)
-            )
-            OpenCountPill(count = state.pendingQuestions.size)
-        }
-        HorizontalDivider(color = PostalColors.border)
-
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .heightIn(min = maxHeight).testTag("navigation-scroll")
         ) {
-            state.dismissError?.let { error ->
+            val queueSelected = state.navigationSelection == QuestionNavigationSelection.Queue
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (queueSelected) PostalColors.attention.copy(alpha = 0.08f) else Color.Transparent)
+                    .clickable(onClickLabel = "Show all open questions", onClick = onShowQueue)
+                    .semantics { selected = queueSelected }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ConnectionStatusDot(state.connectionState)
                 Text(
-                    text = error,
-                    fontSize = 12.sp,
-                    color = PostalColors.dangerForeground,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(PostalColors.danger.copy(alpha = 0.1f))
-                        .padding(8.dp)
+                    text = "Pi Postbox",
+                    fontFamily = PostalDisplayFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = PostalColors.attention,
+                    modifier = Modifier.weight(1f)
                 )
+                OpenCountPill(count = state.pendingQuestions.size)
             }
+            HorizontalDivider(color = PostalColors.border)
 
-            if (state.isLoading) {
-                Text(
-                    text = "Loading sessions…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PostalColors.muted,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
-                )
-            } else if (groups.isEmpty()) {
-                Text(
-                    text = "No active Pi sessions. Start Pi with the Postbox extension configured to this server.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PostalColors.muted,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
-                )
-            } else {
-                groups.forEach { group ->
-                    SidebarProjectSection(
-                        group = group,
-                        navigationSelection = state.navigationSelection,
-                        dismissEnabled = state.queueDismissAvailable,
-                        onSelectProject = onSelectProject,
-                        onSelectSession = onSelectSession,
-                        onSelectQuestion = onSelectQuestion,
-                        onDismissQuestion = onDismissQuestion
-                    )
-                }
-            }
-        }
-
-        HorizontalDivider(color = PostalColors.border)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            TextButton(onClick = onOpenSettings) { Text("Settings") }
-            state.notificationStatusMessage?.let { statusMessage ->
-                Text(
-                    text = statusMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PostalColors.muted
-                )
-            }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .border(1.dp, PostalColors.border, RoundedCornerShape(8.dp))
-                    .background(PostalColors.elevated)
-                    .clickable(onClick = onEditServerUrl)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = if (state.serverStatuses.isEmpty()) "Edit server URL" else "Manage servers",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = PostalColors.subtle
-                )
-                Text(
-                    text = state.baseUrl,
-                    fontSize = 11.sp,
-                    color = PostalColors.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                state.dismissError?.let { error ->
+                    Text(
+                        text = error,
+                        fontSize = 12.sp,
+                        color = PostalColors.dangerForeground,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(PostalColors.danger.copy(alpha = 0.1f))
+                            .padding(8.dp)
+                    )
+                }
+
+                if (state.isLoading) {
+                    Text(
+                        text = "Loading sessions…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PostalColors.muted,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+                    )
+                } else if (groups.isEmpty()) {
+                    Text(
+                        text = "No active Pi sessions. Start Pi with the Postbox extension configured to this server.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PostalColors.muted,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+                    )
+                } else {
+                    groups.forEach { group ->
+                        SidebarProjectSection(
+                            group = group,
+                            navigationSelection = state.navigationSelection,
+                            dismissEnabled = state.queueDismissAvailable,
+                            onSelectProject = onSelectProject,
+                            onSelectSession = onSelectSession,
+                            onSelectQuestion = onSelectQuestion,
+                            onDismissQuestion = onDismissQuestion
+                        )
+                    }
+                }
             }
-            ProtocolSupportLabel(modifier = Modifier.padding(horizontal = 4.dp))
-            serverIdentityText?.let { identity ->
-                Text(
-                    text = identity,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PostalColors.muted,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
+
+            // Fill short drawers; when content is taller, the whole column scrolls.
+            Spacer(Modifier.weight(1f))
+            HorizontalDivider(color = PostalColors.border)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(onClick = onOpenSettings) { Text("Settings") }
+                state.notificationStatusMessage?.let { statusMessage ->
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PostalColors.muted
+                    )
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .border(1.dp, PostalColors.border, RoundedCornerShape(8.dp))
+                        .background(PostalColors.elevated)
+                        .clickable(onClick = onEditServerUrl)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = if (state.serverStatuses.isEmpty()) "Edit server URL" else "Manage servers",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = PostalColors.subtle
+                    )
+                    Text(
+                        text = state.baseUrl,
+                        fontSize = 11.sp,
+                        color = PostalColors.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                ProtocolSupportLabel(modifier = Modifier.padding(horizontal = 4.dp))
+                serverIdentityText?.let { identity ->
+                    Text(
+                        text = identity,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PostalColors.muted,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                }
             }
         }
     }

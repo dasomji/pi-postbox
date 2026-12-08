@@ -22,7 +22,9 @@ const p = spawnSync(
     "--no-daemon",
     "--build-cache",
     "testDebugUnitTest",
-    ...(args.length ? [] : ["lintDebug", "assembleDebug"]),
+    ...(args.length
+      ? []
+      : ["lintDebug", "assembleDebug", "assembleDebugAndroidTest"]),
   ],
   { env: { ...process.env, ANDROID_HOME: sdk }, stdio: "inherit" },
 );

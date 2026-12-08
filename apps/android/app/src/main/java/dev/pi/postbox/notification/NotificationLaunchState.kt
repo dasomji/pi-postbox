@@ -12,16 +12,17 @@ import androidx.compose.runtime.setValue
  */
 class NotificationLaunchState(intent: Intent, savedInstanceState: Bundle?) {
     var questionRequestId by mutableStateOf(
-        if (savedInstanceState != null) savedInstanceState.getString(QUESTION_KEY) else intent.postboxNotificationRequestId()
+        if (savedInstanceState != null) savedInstanceState.getString(QUESTION_KEY) else if (intent.isHistoryLaunch()) null else intent.postboxNotificationRequestId()
     )
         private set
     var mismatchKey by mutableStateOf(
         if (savedInstanceState != null) savedInstanceState.getString(MISMATCH_KEY)
-        else intent.getStringExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY)
+        else if (intent.isHistoryLaunch()) null else intent.getStringExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY)
     )
         private set
 
     fun onNewIntent(intent: Intent) {
+        if (intent.isHistoryLaunch()) return
         questionRequestId = intent.postboxNotificationRequestId()
         mismatchKey = intent.getStringExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY)
     }
@@ -31,6 +32,8 @@ class NotificationLaunchState(intent: Intent, savedInstanceState: Bundle?) {
         outState.putString(QUESTION_KEY, questionRequestId)
         outState.putString(MISMATCH_KEY, mismatchKey)
     }
+
+    private fun Intent.isHistoryLaunch(): Boolean = flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
 
     private companion object {
         const val QUESTION_KEY = "postbox.pendingQuestionNavigation"

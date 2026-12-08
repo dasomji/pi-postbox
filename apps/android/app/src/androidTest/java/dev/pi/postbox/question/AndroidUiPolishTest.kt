@@ -4,9 +4,13 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.requiredWidth
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -37,9 +41,16 @@ class AndroidUiPolishTest {
                 dev.pi.postbox.server.ServerConnectionStatus("Host", QuestionConnectionState.CONNECTED)))
         compose.setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.3f)) {
-                PostboxTheme { Box(Modifier.height(300.dp)) { screen(state) } }
+                PostboxTheme {
+                    // Keep the oversized host aligned at the left edge so navigation
+                    // stays tappable even when this test runs on a portrait phone.
+                    Box(Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+                        .requiredWidth(700.dp).height(300.dp).testTag("wide-drawer-host")) { screen(state) }
+                }
             }
         }
+        val hostBounds = compose.onNodeWithTag("wide-drawer-host").getUnclippedBoundsInRoot()
+        assertEquals(700f, (hostBounds.right - hostBounds.left).value, 1f)
         compose.onNodeWithContentDescription("Open navigation").performClick()
         assertTrue(compose.onNodeWithTag("navigation-drawer").fetchSemanticsNode().boundsInRoot.width <= with(compose.density) { 360.dp.toPx() } + 1f)
         compose.onNode(hasText("Mac question") and hasAnyAncestor(hasTestTag("navigation-scroll"))).performScrollTo().assertIsDisplayed()
@@ -49,6 +60,20 @@ class AndroidUiPolishTest {
         compose.onNodeWithText("Settings").assertIsNotDisplayed()
         compose.onNodeWithContentDescription("Open navigation").assertIsDisplayed()
         assertFalse(compose.activity.isFinishing)
+    }
+
+    @Test fun narrowDrawerLeavesAnAccessibleScrim() {
+        compose.setContent {
+            PostboxTheme {
+                Box(Modifier.requiredWidth(360.dp).height(600.dp)) {
+                    screen(QuestionWorkflowState("https://mac.example/", isLoading = false))
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Open navigation").performClick()
+        val bounds = compose.onNodeWithTag("navigation-drawer").getUnclippedBoundsInRoot()
+        val width = bounds.right - bounds.left
+        assertTrue("A 360dp host must leave at least 54dp of scrim", width <= 306.dp)
     }
 
     @Test fun cancelledQuestionRendersOneTerminalCardAndQueueRetainsResolutionNotice() {
@@ -92,7 +117,16 @@ class AndroidUiPolishTest {
         restored.onNewIntent(Intent(NotificationTapTarget.ACTION_OPEN_QUESTION)
             .setData(android.net.Uri.parse(NotificationTapTarget.OpenQuestion("second").toDeepLinkUri())))
         assertEquals("second", restored.questionRequestId)
+        val historyIntent = Intent(intent).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+            .putExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY, "old-mismatch")
+        val historyLaunch = NotificationLaunchState(historyIntent, null)
+        assertNull(historyLaunch.questionRequestId)
+        assertNull(historyLaunch.mismatchKey)
+        restored.onNewIntent(historyIntent)
+        assertEquals("second", restored.questionRequestId)
         restored.consumeQuestion()
+        restored.onNewIntent(historyIntent)
+        assertNull(restored.questionRequestId)
         assertNull(NotificationLaunchState(intent, Bundle().also(restored::save)).questionRequestId)
     }
 
