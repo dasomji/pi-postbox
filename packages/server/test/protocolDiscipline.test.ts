@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- the imported helper checks supplied in-memory JSON without filesystem reads.
 import { describe, expect, it } from "vitest";
 import { assertAndroidFixtureServerVersion } from "../../../scripts/protocol-discipline.mjs";
 

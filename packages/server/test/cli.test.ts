@@ -1,3 +1,4 @@
+// postbox:reads-repository
 import { readFileSync } from "node:fs";
 import { PROTOCOL_VERSION, ServerProfileMetadataRecordSchema } from "@pi-postbox/protocol";
 import { mkdtemp, readFile, rm } from "node:fs/promises";

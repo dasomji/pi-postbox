@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- Git commands and README/config/icon paths belong to mkdtemp repositories.
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

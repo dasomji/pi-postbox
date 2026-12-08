@@ -23,6 +23,20 @@ npm install -g @wienerberliner/pi-postbox
 pi-postbox-server
 ```
 
+With npm 12, dependency install scripts are blocked by default. Before starting
+the global server, explicitly build its native SQLite addon:
+
+```bash
+npm run install --prefix "$(npm root -g)/@wienerberliner/pi-postbox/node_modules/better-sqlite3"
+```
+
+For a checkout, use `npm run install --prefix node_modules/better-sqlite3` after
+installing dependencies and before smoke verification/startup. For a Pi-managed
+install, use its actual package directory plus `node_modules/better-sqlite3` as
+the prefix. Repeat after an update if npm blocks the script again or SQLite
+bindings fail to load. This runs only that addon's install command and changes
+no repository/global install-script policy.
+
 This global install is separate from `pi install npm:@wienerberliner/pi-postbox`, which installs the Pi resources and bundled package-local autostart support but does not put `pi-postbox-server` on your shell `PATH`.
 
 The CLI prints the listening URL. Port `32187` is the fixed canonical production default; if it is already in use, startup fails instead of changing the local/Tailnet URL. Free `32187`, or deliberately configure one stable alternative with `--port` / `PI_POSTBOX_PORT`.

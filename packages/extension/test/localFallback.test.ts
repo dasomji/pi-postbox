@@ -1,3 +1,4 @@
+// postbox:reads-repository
 import { readFileSync } from "node:fs";
 import type { AskCreatePayload, AskResult, ExtensionServerMessage, SessionRegisterPayload } from "@pi-postbox/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";

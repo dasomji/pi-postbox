@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- profile metadata reads use isolated temporary server fixtures.
 import { type ExtensionClientMessage, StateSnapshotSchema, type ServerProfileIdentity } from "@pi-postbox/protocol";
 import type { FastifyInstance } from "fastify";
 import { mkdtemp, readFile, rm } from "node:fs/promises";

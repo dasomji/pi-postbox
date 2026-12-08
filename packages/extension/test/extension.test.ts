@@ -1,3 +1,5 @@
+// postbox:reads-repository
+// Session cwd also reaches real collectProjectMetadata: Git and .pi-postbox.json in this checkout.
 import {
   PROTOCOL_VERSION,
   SERVER_PROFILE_METADATA_VERSION,

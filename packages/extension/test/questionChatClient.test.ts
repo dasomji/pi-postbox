@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- open() drives fake WebSocket events; no repository files are read.
 import type { AskCreatePayload, ExtensionServerMessage, SessionRegisterPayload } from "@pi-postbox/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PostboxClient } from "../src/client/PostboxClient.js";

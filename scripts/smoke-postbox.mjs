@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn, execFileSync } from "node:child_process";
+import { createStderrTail } from "./stderr-tail.mjs";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm, writeFile, unlink } from "node:fs/promises";
@@ -25,18 +26,13 @@ import {
 const root = resolve(new URL("..", import.meta.url).pathname);
 const cliPath = join(root, "packages/server/dist/cli.js");
 const serverPublicDir = join(root, "packages/server/dist/public");
-let stderr = "";
+const stderr = createStderrTail();
 let stderrPrinted = false;
 function printServerStderr() {
-  if (!stderr || stderrPrinted) return;
+  if (!stderr.text() || stderrPrinted) return;
   stderrPrinted = true;
-  const tail = Buffer.from(stderr.trimEnd().split("\n").slice(-200).join("\n"));
-  let start = Math.max(0, tail.length - 64 * 1024);
-  // Do not turn a truncated UTF-8 code point into a larger replacement character.
-  while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;
   console.error(
-    "Server stderr (last 200 lines, at most 64 KiB):\n" +
-      tail.toString("utf8", start),
+    "Server stderr (last 200 lines, at most 64 KiB):\n" + stderr.text(),
   );
 }
 
@@ -449,11 +445,9 @@ async function main() {
     servers.add(child);
     child.launchedAt = new Date().toISOString();
     child.once("error", (error) => {
-      stderr += String(error);
+      stderr.append(String(error));
     });
-    child.stderr?.on("data", (chunk) => {
-      stderr += chunk.toString();
-    });
+    stderr.capture(child.stderr);
     child.stdout?.on("data", (chunk) =>
       process.stdout.write(`[server] ${chunk}`),
     );
