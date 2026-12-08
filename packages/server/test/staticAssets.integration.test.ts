@@ -9,7 +9,13 @@ import { readUiAssetManifest } from "../src/staticAssets.js";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  // A failed/timed-out child cleanup must not prevent later root-directory
+  // cleanup. Try every teardown, then retain every failure for the test report.
+  const errors = [];
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    try { await cleanup(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length) throw new AggregateError(errors, "Asset fixture cleanup failed");
 });
 
 async function within<T>(promise: Promise<T>, label: string): Promise<T> {
@@ -34,9 +40,9 @@ const address = await app.listen({ host: '127.0.0.1', port: 0 });
 console.log('ASSETS_READY ' + JSON.stringify({ url: address, startedAt: performance.timeOrigin, pid: process.pid }));
 `;
 
-async function startServer(root: string, extraArgs: string[] = []) {
+async function startServer(root: string, extraArgs: string[] = [], script = runner) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PI_POSTBOX_")));
-  const child = spawn(process.execPath, ["--input-type=module", "-e", runner, "--",
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script, "--",
     "--profile=production", `--profile-state-dir=${root}`, "--database=:memory:", "--no-tailscale", ...extraArgs
   ], {
     cwd: root,
@@ -63,7 +69,10 @@ async function startServer(root: string, extraArgs: string[] = []) {
     void exited.then((result) => reject(new Error(`Server exited before ready: ${JSON.stringify(result)}\n${output}`)), reject);
   }), "asset server startup");
   expect([32187, 45795]).not.toContain(Number(new URL(receipt.url).port));
-  return { ...receipt, stop: async () => {
+  return { ...receipt, exitNow: async () => {
+    child.kill("SIGUSR2");
+    expect(await within(exited, "asset server exit backstop"), output).toEqual({ code: 23, signal: null });
+  }, stop: async () => {
     child.kill("SIGTERM");
     expect(await within(exited, "asset server shutdown"), output).toEqual({ code: 0, signal: null });
   } };
@@ -93,6 +102,7 @@ describe("built executable/static asset consistency", () => {
       .map(async (path) => (await stat(path)).mtimeMs)));
     const args = override ? [`--ui-dist-dir=${uiRoot}`] : [];
     const server = await startServer(root, args);
+    expect(await readdir(join(root, "ui-snapshots"))).toHaveLength(1);
     expect(server.startedAt).toBeGreaterThan(newestBuildMs);
     const health = await (await fetch(`${server.url}/healthz`)).json();
     expect(health).toMatchObject({ version, buildId: expectedBuildId, profile: { kind: "production", id: "production" } });
@@ -135,6 +145,13 @@ describe("built executable/static asset consistency", () => {
     expect((await (await fetch(`${restarted.url}/healthz`)).json()).buildId).toBe(newBuildId);
     await restarted.stop();
     await server.stop();
+    expect(await readdir(join(root, "ui-snapshots"))).toEqual([]);
     expect(await readdir(join(root, "tmp"))).toEqual([]);
+    // process.exit skips Fastify hooks (as on an uncaught crash or shutdown
+    // timeout). The synchronous exit listener still removes the owned copy.
+    const exiting = await startServer(root, args, runner + "\nprocess.once('SIGUSR2', () => process.exit(23));\n");
+    expect(await readdir(join(root, "ui-snapshots"))).toHaveLength(1);
+    await exiting.exitNow();
+    expect(await readdir(join(root, "ui-snapshots"))).toEqual([]);
   }, 30_000);
 });

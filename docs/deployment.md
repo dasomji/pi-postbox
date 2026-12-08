@@ -393,15 +393,23 @@ The global npm install is only for shell `PATH` access; it is not required for P
 ## Health and monitoring
 
 The built server pins its static UI to the executable at startup: it copies the
-selected assets into a private temporary directory, verifies the copy against the
+selected assets into a private directory under
+`<profile-state-dir>/ui-snapshots/<pid>-<process-start>-<random>`, verifies the copy against the
 file hashes included in `buildId`, and serves only that snapshot. Replacing an
 installation or rebuilding a checkout cannot give an older API the newer UI.
-Startup fails if a copied file differs from its captured hash. A disk snapshot
-keeps memory bounded and preserves streaming, ETags and asset cache headers;
-`index.html` uses `no-cache`. Shutdown removes the copy; an uncatchable kill may
-leave an orphan temporary directory. Database images are not static UI assets.
+Startup fails if a copied file differs from its captured hash, the source manifest
+changes during copying, or the index references missing Vite chunks. Profile state
+survives OS temporary-file cleaners. A disk snapshot keeps memory bounded and
+preserves streaming and cache headers. Source mtimes are copied too, keeping ETags
+and Last-Modified stable across restarts over unchanged assets; `index.html` uses
+`no-cache`. Normal shutdown and a synchronous process-exit backstop remove the copy.
+SIGKILL, power loss or filesystem failures may leave orphans; startup collects older
+snapshots with dead owners, recognizes its own reused PID by process start time,
+and preserves other live owners conservatively. Database images are not static UI assets.
 Explicit `--ui-dist-dir` / `PI_POSTBOX_UI_DIST_DIR` overrides are also snapshotted
-and included in the build hash (nested symlinks are refused). Restart after a build
+and included in the build hash. A root symlink must resolve to a directory; nested
+symlinks and special files are refused. `status` does not read local UI output.
+Restart after a build
 to use the updated UI. The separate Vite/HMR development flow is unchanged.
 
 Use the printed local URL for wrappers or manual checks:

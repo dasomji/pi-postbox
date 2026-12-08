@@ -19,7 +19,7 @@ export function createRuntimeBuildId(version: string, runtimeDir: string, uiAsse
 
   const visit = (directory: string): void => {
     const entries = readdirSync(directory, { withFileTypes: true })
-      .sort((left, right) => left.name.localeCompare(right.name));
+      .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
     for (const entry of entries) {
       // Fingerprint the selected UI's captured manifest below, including explicit
       // overrides. Those same file hashes validate the process-owned snapshot.
@@ -47,6 +47,14 @@ export function getServerRuntimeIdentity(uiDistDir?: string): ServerRuntimeIdent
   return getServerRuntimeBuild(uiDistDir).identity;
 }
 
+export function getServerPackageVersion(): string {
+  const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as { version?: unknown };
+  if (typeof packageJson.version !== "string" || packageJson.version.length === 0) {
+    throw new Error(`Server package version is missing from ${packageJsonPath}`);
+  }
+  return packageJson.version;
+}
+
 export function getServerRuntimeBuild(uiDistDir = join(defaultRuntimeDir, "public")): {
   identity: ServerRuntimeIdentity;
   uiAssets: UiAssetManifest;
@@ -54,15 +62,12 @@ export function getServerRuntimeBuild(uiDistDir = join(defaultRuntimeDir, "publi
   const root = resolve(uiDistDir);
   const cached = cachedBuilds.get(root);
   if (cached) return cached;
-  const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as { version?: unknown };
-  if (typeof packageJson.version !== "string" || packageJson.version.length === 0) {
-    throw new Error(`Server package version is missing from ${packageJsonPath}`);
-  }
+  const version = getServerPackageVersion();
   const uiAssets = readUiAssetManifest(root);
   const build = {
     identity: {
-      version: packageJson.version,
-      buildId: createRuntimeBuildId(packageJson.version, defaultRuntimeDir, uiAssets)
+      version,
+      buildId: createRuntimeBuildId(version, defaultRuntimeDir, uiAssets)
     },
     uiAssets
   };

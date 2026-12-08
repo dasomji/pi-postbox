@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPostboxApp, type ServerInstanceAwareApp } from "./app.js";
-import { getServerRuntimeBuild } from "./runtimeIdentity.js";
+import { getServerPackageVersion, getServerRuntimeBuild } from "./runtimeIdentity.js";
 import type { UiAssetManifest } from "./staticAssets.js";
 import { serviceMain } from "./service.js";
 import { createServer } from "node:net";
@@ -100,7 +100,8 @@ export function parseCliOptions(argv: string[], env: NodeJS.ProcessEnv): CliOpti
   const tailscaleDisabled = argv.includes("--no-tailscale") || ["off", "0", "false", "no"].includes(tailscaleEnv);
   const tailscaleEnabled = !tailscaleDisabled;
   const uiDistDir = getFlagValue("--ui-dist-dir") ?? env.PI_POSTBOX_UI_DIST_DIR;
-  const { identity: runtimeIdentity, uiAssets } = getServerRuntimeBuild(uiDistDir);
+  // Status inspects the running server's identity, never local UI build output.
+  const runtime = command === "serve" ? getServerRuntimeBuild(uiDistDir) : undefined;
 
   const host = getFlagValue("--host") ?? env.PI_POSTBOX_HOST ?? "127.0.0.1";
   const portText = getFlagValue("--port") ?? env.PI_POSTBOX_PORT ?? String(profile.kind === "production" ? DEFAULT_POSTBOX_PORT : 0);
@@ -129,13 +130,13 @@ export function parseCliOptions(argv: string[], env: NodeJS.ProcessEnv): CliOpti
     host,
     port,
     uiDistDir,
-    uiAssets,
+    uiAssets: runtime?.uiAssets,
     databasePath: getFlagValue("--database") ?? env.PI_POSTBOX_DATABASE ?? defaultCliDatabasePath(profileStateDir),
     profile,
     profileStateDir,
     metadataPath,
-    version: runtimeIdentity.version,
-    buildId: getFlagValue("--build-id") ?? env.PI_POSTBOX_BUILD_ID ?? runtimeIdentity.buildId,
+    version: runtime?.identity.version ?? getServerPackageVersion(),
+    buildId: getFlagValue("--build-id") ?? env.PI_POSTBOX_BUILD_ID ?? runtime?.identity.buildId ?? "",
     sessionHideOfflineAfterMs,
     sessionRetentionMs,
     fcmServiceAccountPath:
@@ -447,6 +448,7 @@ export async function createCliPostboxApp(
     logger: true,
     uiDistDir: options.uiDistDir,
     uiAssets: options.uiAssets,
+    profileStateDir: options.profileStateDir,
     databasePath: options.databasePath,
     profile: options.profile,
     version: options.version,
@@ -479,35 +481,44 @@ export async function main(argv = process.argv.slice(2), env = process.env): Pro
   const app = await createCliPostboxApp(options, () => void requestShutdown());
   const requestShutdown = createShutdownHandler(app);
 
-  process.once("SIGINT", () => void requestShutdown());
-  process.once("SIGTERM", () => void requestShutdown());
+  const onSignal = () => void requestShutdown();
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
 
-  const address = await listenOnConfiguredPort(app, {
-    host: options.host,
-    port: options.port,
-    profile: options.profile,
-    metadataPath: options.metadataPath,
-    buildId: options.buildId,
-    warn: (message) => console.warn(message)
-  });
-  console.log(`pi-postbox-server listening on ${address}`);
-  console.log(`Profile: ${options.profile.id} (${options.profile.kind})`);
-  const portNotice = describePostboxPortSelection(options.port, address);
-  if (portNotice) console.warn(portNotice);
-
-  if (options.tailscaleEnabled) {
-    const tailscale = await exposePostboxWithTailscale({
-      localUrl: `${address}/`,
-      profile: options.profile
+  try {
+    const address = await listenOnConfiguredPort(app, {
+      host: options.host,
+      port: options.port,
+      profile: options.profile,
+      metadataPath: options.metadataPath,
+      buildId: options.buildId,
+      warn: (message) => console.warn(message)
     });
-    console.log(`Tailscale Serve: ${tailscale.state}${tailscale.diagnostic ? ` - ${tailscale.diagnostic}` : ""}`);
-    if (tailscale.tailnetUrl) {
-      console.log(`Tailnet URL: ${tailscale.tailnetUrl}`);
-      console.log(`Remote Pi machines: export PI_POSTBOX_URL=${tailscale.tailnetUrl}`);
+    console.log(`pi-postbox-server listening on ${address}`);
+    console.log(`Profile: ${options.profile.id} (${options.profile.kind})`);
+    const portNotice = describePostboxPortSelection(options.port, address);
+    if (portNotice) console.warn(portNotice);
+
+    if (options.tailscaleEnabled) {
+      const tailscale = await exposePostboxWithTailscale({
+        localUrl: `${address}/`,
+        profile: options.profile
+      });
+      console.log(`Tailscale Serve: ${tailscale.state}${tailscale.diagnostic ? ` - ${tailscale.diagnostic}` : ""}`);
+      if (tailscale.tailnetUrl) {
+        console.log(`Tailnet URL: ${tailscale.tailnetUrl}`);
+        console.log(`Remote Pi machines: export PI_POSTBOX_URL=${tailscale.tailnetUrl}`);
+      }
+      if (tailscale.remediation) console.log(tailscale.remediation);
+    } else {
+      console.log("Tailscale Serve: disabled by --no-tailscale or PI_POSTBOX_TAILSCALE=off");
     }
-    if (tailscale.remediation) console.log(tailscale.remediation);
-  } else {
-    console.log("Tailscale Serve: disabled by --no-tailscale or PI_POSTBOX_TAILSCALE=off");
+  } catch (error) {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    try { await app.close(); }
+    catch (cleanupError) { app.log.error({ err: cleanupError }, "Failed to close server after startup failure"); }
+    throw error;
   }
 }
 

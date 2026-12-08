@@ -53,6 +53,7 @@ export interface CreatePostboxAppOptions {
   profile?: ServerProfileIdentity;
   uiDistDir?: string;
   uiAssets?: UiAssetManifest;
+  profileStateDir?: string;
   databasePath?: string;
   staleAfterMs?: number;
   offlineAfterMs?: number;
@@ -105,7 +106,9 @@ function defaultDatabasePath(): string {
 }
 
 export async function createPostboxApp(options: CreatePostboxAppOptions = {}): Promise<FastifyInstance> {
-  const uiSnapshot = await snapshotUiAssets(options.uiAssets ?? readUiAssetManifest(options.uiDistDir ?? defaultUiDistDir()));
+  const profileStateDir = options.profileStateDir ?? (options.databasePath === ":memory:"
+    ? undefined : dirname(resolve(options.databasePath ?? defaultDatabasePath())));
+  const uiSnapshot = await snapshotUiAssets(options.uiAssets ?? readUiAssetManifest(options.uiDistDir ?? defaultUiDistDir()), profileStateDir);
   try {
     return await createAppWithSnapshot(options, uiSnapshot);
   } catch (error) {
