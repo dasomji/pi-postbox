@@ -26,7 +26,7 @@ class QuestionChatOwnerTest {
     @Test
     fun bindWhileForegroundProbesAndShowsNotStartedWhenNoRuntimeExists() = runTest {
         val client = FakeQuestionChatHttpClient(probeResult = QuestionChatProbeResult.NotStarted)
-        val owner = QuestionChatOwner(client, FakeQuestionChatEventTransport(), backgroundScope)
+        val owner = QuestionChatOwner(client, FakeQuestionChatEventTransport(), backgroundScope, monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -49,7 +49,7 @@ class QuestionChatOwnerTest {
                 )
             )
         )
-        val owner = QuestionChatOwner(client, FakeQuestionChatEventTransport(), backgroundScope)
+        val owner = QuestionChatOwner(client, FakeQuestionChatEventTransport(), backgroundScope, monotonicMillis = { testScheduler.currentTime })
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         advanceUntilIdle()
@@ -70,7 +70,7 @@ class QuestionChatOwnerTest {
             exactActivation = QuestionChatActivationResult.Ready(snapshot),
             snapshot = snapshot
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         advanceUntilIdle()
@@ -93,7 +93,7 @@ class QuestionChatOwnerTest {
                 QuestionChatSendResponse(clientCommandId = "android-chat-1", mode = QuestionChatSendMode.TURN)
             )
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         advanceUntilIdle()
@@ -142,7 +142,7 @@ class QuestionChatOwnerTest {
                 }
             }
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         transport.openReady.complete(Unit)
@@ -169,7 +169,7 @@ class QuestionChatOwnerTest {
             httpClient = client,
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -191,7 +191,7 @@ class QuestionChatOwnerTest {
             snapshot = snapshot
         )
         val mismatches = mutableListOf<ProtocolMismatch>()
-        val owner = QuestionChatOwner(client, transport, backgroundScope, onProtocolMismatch = mismatches::add)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, onProtocolMismatch = mismatches::add, monotonicMillis = { testScheduler.currentTime })
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         advanceUntilIdle()
@@ -230,7 +230,7 @@ class QuestionChatOwnerTest {
                 }
             }
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -257,7 +257,7 @@ class QuestionChatOwnerTest {
             probeResult = QuestionChatProbeResult.Ready(snapshot),
             snapshot = snapshot
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -289,7 +289,7 @@ class QuestionChatOwnerTest {
                 initial.copy(sequence = fetches)
             }
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -315,7 +315,7 @@ class QuestionChatOwnerTest {
                 snapshot
             }
         )
-        val owner = QuestionChatOwner(client, transport, backgroundScope)
+        val owner = QuestionChatOwner(client, transport, backgroundScope, monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -340,7 +340,7 @@ class QuestionChatOwnerTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -395,7 +395,7 @@ class QuestionChatOwnerTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -429,7 +429,7 @@ class QuestionChatOwnerTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -456,7 +456,7 @@ class QuestionChatOwnerTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -486,7 +486,7 @@ class QuestionChatOwnerTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -525,7 +525,7 @@ class QuestionChatOwnerTest {
             httpClient = client,
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -573,7 +573,7 @@ class QuestionChatOwnerTest {
             eventTransport = transport,
             scope = backgroundScope,
             markdownParserDispatcher = backgroundScope.coroutineContext[ContinuationInterceptor] as kotlinx.coroutines.CoroutineDispatcher
-        )
+        , monotonicMillis = { testScheduler.currentTime })
 
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
@@ -595,7 +595,7 @@ class QuestionChatOwnerTest {
             markdownParser = object : SafeMarkdownParser() {
                 override fun parse(source: String): SafeMarkdownRenderResult { parses++; return super.parse(source) }
             }, markdownParserDispatcher = dispatcher
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         runCurrent()

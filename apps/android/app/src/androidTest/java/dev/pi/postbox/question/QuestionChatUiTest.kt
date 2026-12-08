@@ -251,7 +251,7 @@ class QuestionChatUiTest {
         var discards = 0
         val workflow = questionChatWorkflow(state = QuestionChatState.READY).let { it.copy(owner = it.owner.copy(
             pendingCommand = dev.pi.postbox.questionchat.QuestionChatPendingCommand("same-id", "private",
-                dev.pi.postbox.questionchat.QuestionChatCommandPhase.RETRYABLE),
+                dev.pi.postbox.questionchat.QuestionChatCommandPhase.RETRYABLE, firstDispatchMs = 0),
             actionMessage = "Command outcome unknown.")) }
         composeRule.setContent { TestTheme {
             QuestionChatPanel(workflow, { retries++ }, {}, {}, {}, {}, {}, Modifier.fillMaxSize(), onDiscard = { discards++ })
@@ -271,7 +271,7 @@ class QuestionChatUiTest {
     fun unresolvedSendKeepsAuthoritativeStopEnabledAlongsideDisabledSteer() {
         val workflow = questionChatWorkflow().let { it.copy(owner = it.owner.copy(
             draftText = "still sending",
-            pendingCommand = dev.pi.postbox.questionchat.QuestionChatPendingCommand("send-id", "still sending"))) }
+            pendingCommand = dev.pi.postbox.questionchat.QuestionChatPendingCommand("send-id", "still sending", firstDispatchMs = 0))) }
         composeRule.setContent { TestTheme {
             QuestionChatPanel(workflow, {}, {}, {}, {}, {}, {}, Modifier.fillMaxSize())
         } }

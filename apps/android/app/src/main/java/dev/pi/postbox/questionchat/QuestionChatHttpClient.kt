@@ -194,7 +194,7 @@ internal fun parseSendResponse(body: JsonObject): QuestionChatCommandResult<Ques
         "accepted" -> QuestionChatCommandResult.Accepted(
             QuestionChatSendResponse(
                 clientCommandId = body.requiredString("clientCommandId"),
-                mode = when (body["mode"]?.jsonPrimitive?.contentOrNull) {
+                mode = when ((body["mode"] as? JsonPrimitive)?.contentOrNull) {
                     "turn" -> QuestionChatSendMode.TURN
                     "steer" -> QuestionChatSendMode.STEER
                     else -> null

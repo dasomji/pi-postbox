@@ -118,10 +118,11 @@ class QuestionChatRecoveryTest {
         assertTrue(f.owner.state.value.draftNeedsReview)
     }
 
-    @Test fun successfulIdleResyncResetsBackoffForEveryLaterEof() = runTest {
+    @Test fun stableIdleStreamResetsBackoffForLaterEof() = runTest {
         val f = Fixture(this)
         f.start()
         repeat(8) { index ->
+            advanceTimeBy(30_000); runCurrent() // An ONLINE snapshot alone does not reset the budget.
             f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
             advanceTimeBy(499); runCurrent()
             assertEquals(index + 1, f.transport.connections.size)
@@ -433,12 +434,122 @@ class QuestionChatRecoveryTest {
         assertNull(f.owner.state.value.lastAcceptedMode)
     }
 
-    private class Fixture(scope: TestScope) {
+    @Test fun deepSleepExpiresRetryOnForegroundWithoutAdvancingCoroutineTime() = runTest {
+        var elapsed = 0L
+        val f = Fixture(this) { elapsed }
+        f.start()
+        f.client.send = { _, _ -> throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("slept through the dedupe TTL"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        f.owner.dispatch(QuestionChatIntent.SetForeground(false))
+        elapsed += 20 * 60_000
+        assertEquals(0, testScheduler.currentTime)
+        f.owner.dispatch(QuestionChatIntent.SetForeground(true))
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("slept through the dedupe TTL", f.owner.state.value.draftText)
+        assertTrue(f.owner.state.value.draftNeedsReview)
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(1, f.client.sends.size)
+    }
+
+    @Test fun snapshotCannotPromoteExpiredRetryEvenWhenExpiryDelayDidNotRun() = runTest {
+        var elapsed = 0L
+        val f = Fixture(this) { elapsed }
+        f.start()
+        val gate = CompletableDeferred<Unit>()
+        f.client.fetch = { gate.await(); snapshot() }
+        f.client.send = { _, _ -> throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("restore before promotion"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        elapsed = 20 * 60_000L
+        gate.complete(Unit); runCurrent()
+        assertEquals(0, testScheduler.currentTime)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("restore before promotion", f.owner.state.value.draftText)
+    }
+
+    @Test fun fastSnapshotThenEofDoesNotResetReconnectBudget() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(500); runCurrent()
+        assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(1_000); runCurrent()
+        assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(100_000); runCurrent()
+        assertEquals(3, f.transport.connections.size)
+        assertEquals(QuestionChatConnectionState.OFFLINE, f.owner.state.value.session?.connection)
+    }
+
+    @Test fun aLiveEventCanResetReconnectBudgetWithoutWaitingThirtySeconds() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(500); runCurrent()
+        f.transport.event(QuestionChatEvent.Lifecycle("ask", 1, QuestionChatState.GENERATING))
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(500); runCurrent()
+        assertEquals(3, f.transport.connections.size)
+    }
+
+    @Test fun runtimeFailureIsDefinitiveAndNeverOfferedAsRetry() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.send = { _, _ -> QuestionChatCommandResult.Unavailable(
+            QuestionChatAvailabilityError(QuestionChatAvailabilityCode.RUNTIME_FAILURE, "rejected before acceptance")) }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("restore this"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        assertNull(f.owner.state.value.pendingCommand)
+        assertEquals("restore this", f.owner.state.value.draftText)
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(1, f.client.sends.size)
+    }
+
+    @Test fun ordinaryUnsentDraftDoesNotAcquireUnconfirmedWarningAfterRebinding() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("never dispatched"))
+        f.owner.bind(QuestionChatBindingKey("https://other.example/", "other"))
+        f.owner.bind(QuestionChatBindingKey("https://test.example/", "ask"))
+        assertEquals("never dispatched", f.owner.state.value.draftText)
+        assertFalse(f.owner.state.value.draftNeedsReview)
+    }
+
+    @Test fun confirmedUserMessageClearsDraftRestoredWhenStopSupersededSteer() = runTest {
+        val f = Fixture(this)
+        f.client.snapshot = snapshot(QuestionChatState.GENERATING)
+        f.start()
+        f.client.send = { _, _ -> awaitCancellation() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("already accepted steer"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        val id = f.client.sends.single().first
+        f.owner.dispatch(QuestionChatIntent.Stop)
+        assertTrue(f.owner.state.value.draftNeedsReview)
+        f.transport.event(QuestionChatEvent.MessageStarted("ask", 1, QuestionChatMessage.User(id, "already accepted steer")))
+        assertEquals("", f.owner.state.value.draftText)
+        assertFalse(f.owner.state.value.draftNeedsReview)
+    }
+
+    @Test fun stopRetryIsDiscardedWhenAnotherClientStartsANewTurn() = runTest {
+        val f = Fixture(this)
+        f.client.snapshot = snapshot(QuestionChatState.GENERATING).copy(messages = listOf(QuestionChatMessage.User("turn-1", "first turn")))
+        f.start()
+        f.client.stop = { throw IOException() }
+        f.owner.dispatch(QuestionChatIntent.Stop)
+        f.transport.event(QuestionChatEvent.MessageStarted("ask", 1, QuestionChatMessage.User("turn-2", "another turn")))
+        assertNull(f.owner.state.value.pendingCommand)
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(1, f.client.stops.size)
+    }
+
+    private class Fixture(scope: TestScope, elapsedMillis: () -> Long = { scope.testScheduler.currentTime }) {
         val client = Client()
         val transport = Transport()
         val owner = QuestionChatOwner(client, transport, scope.backgroundScope,
             markdownParserDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(scope.testScheduler),
-            reconnectDelaysMs = listOf(500, 1_000), monotonicMillis = { scope.testScheduler.currentTime })
+            reconnectDelaysMs = listOf(500, 1_000), monotonicMillis = elapsedMillis)
         fun start() {
             owner.dispatch(QuestionChatIntent.SetForeground(true))
             owner.bind(QuestionChatBindingKey("https://test.example/", "ask"))

@@ -80,6 +80,19 @@ the retention lifetime; Android expires its slot four minutes after first dispat
 An accepted ACK may omit `mode` for older extension peers; clients must treat it as
 accepted with unknown mode rather than retrying it indefinitely.
 
+Execution deduplication also survives Pi reload independently of transient relay
+and registry caches. The private v2 recovery manifest may contain up to 256 recent
+command receipts: hashed IDs and payload fingerprints, command kind, accepted
+mode, expiry and pending/accepted disposition. It contains no command message
+text. A write-ahead receipt is persisted before SDK invocation/abort; acceptance
+is then recorded before acknowledging. Recovered accepted commands return their
+original acknowledgement without starting a turn or aborting a newer one. A
+recovered pending receipt returns non-retryable `invalid_command` with a “may
+have been sent — check the transcript” message. Unexpired receipts are never
+evicted to make room; capacity rejects new commands until receipts expire after
+five minutes. Existing manifests without receipts remain readable. Transcript
+finalization may renumber messages without changing these execution receipts.
+
 Every correlated server-to-extension request/response command has a relay `requestId`; one-way notifications such as `chat.cleanup` do not require one. The extension response must carry that matching correlation id, and Question Chat payloads also carry the owning Postbox Question id. The principal command/result pairs are:
 
 | Server command | Extension result |

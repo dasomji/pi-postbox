@@ -51,7 +51,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val viewModel = startedViewModel(
             client = RecordingWorkflowQuestionChatClient(questionWorkflowState()),
@@ -78,7 +78,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val viewModel = startedViewModel(
             client = RecordingWorkflowQuestionChatClient(questionWorkflowState()),
@@ -110,7 +110,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
         val viewModel = startedViewModel(
@@ -140,7 +140,7 @@ class QuestionWorkflowQuestionChatTest {
             ),
             eventTransport = transport,
             scope = backgroundScope
-        )
+        , monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
         val viewModel = startedViewModel(
@@ -284,7 +284,7 @@ class QuestionWorkflowQuestionChatTest {
                 throw IOException("lost ACK")
             }
         }
-        val owner = QuestionChatOwner(chatClient, FakeWorkflowQuestionChatEventTransport().apply { openReady.complete(Unit) }, backgroundScope)
+        val owner = QuestionChatOwner(chatClient, FakeWorkflowQuestionChatEventTransport().apply { openReady.complete(Unit) }, backgroundScope, monotonicMillis = { testScheduler.currentTime })
         val stateStream = FakeWorkflowStateStream()
         val client = RecordingWorkflowQuestionChatClient(questionWorkflowState())
         val workflow = QuestionWorkflowViewModel(VERIFIED_BASE_URL, client, stateStream, backgroundScope,
@@ -390,7 +390,7 @@ private class RecordingQuestionChatOwner(
     httpClient = httpClient,
     eventTransport = eventTransport,
     scope = scope
-) {
+, monotonicMillis = { 0L }) {
     val operations = mutableListOf<RecordedQuestionChatOwnerOperation>()
 
     override fun dispatch(intent: QuestionChatIntent) {

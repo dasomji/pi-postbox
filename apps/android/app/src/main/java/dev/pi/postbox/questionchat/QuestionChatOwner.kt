@@ -1,5 +1,6 @@
 package dev.pi.postbox.questionchat
 
+import android.os.SystemClock
 import dev.pi.postbox.protocol.PostboxProtocolMismatchException
 import dev.pi.postbox.protocol.ProtocolMismatch
 import java.io.Closeable
@@ -82,10 +83,11 @@ class QuestionChatPendingCommand(
     val clientCommandId: String,
     val message: String?, // null means Stop
     val phase: QuestionChatCommandPhase = QuestionChatCommandPhase.IN_FLIGHT,
-    val firstDispatchMs: Long = 0,
-    val kind: QuestionChatCommandKind = if (message == null) QuestionChatCommandKind.STOP else QuestionChatCommandKind.SEND
+    val firstDispatchMs: Long,
+    val kind: QuestionChatCommandKind = if (message == null) QuestionChatCommandKind.STOP else QuestionChatCommandKind.SEND,
+    val targetTurnId: String? = null
 ) {
-    fun withPhase(phase: QuestionChatCommandPhase) = QuestionChatPendingCommand(clientCommandId, message, phase, firstDispatchMs, kind)
+    fun withPhase(phase: QuestionChatCommandPhase) = QuestionChatPendingCommand(clientCommandId, message, phase, firstDispatchMs, kind, targetTurnId)
     override fun toString(): String = "QuestionChatPendingCommand(redacted)"
 }
 
@@ -123,7 +125,7 @@ open class QuestionChatOwner(
     private val markdownParserDispatcher: CoroutineDispatcher = defaultQuestionChatMarkdownParserDispatcher,
     private val newCommandId: () -> String = { UUID.randomUUID().toString() },
     private val reconnectDelaysMs: List<Long> = listOf(500, 1_000, 2_000, 4_000, 8_000),
-    private val monotonicMillis: () -> Long = { System.nanoTime() / 1_000_000 }
+    private val monotonicMillis: () -> Long = { SystemClock.elapsedRealtime() }
 ) : Closeable {
     private val mutableState = MutableStateFlow(QuestionChatOwnerState())
     private val mutableIdle = MutableStateFlow(true)
@@ -139,7 +141,15 @@ open class QuestionChatOwner(
     private var commandJob: Job? = null
     private var retryExpiryJob: Job? = null
     // Text only, bounded ordinary RAM; never retain an old command ID or runtime.
-    private val releasedDrafts = linkedMapOf<QuestionChatBindingKey, String>()
+    private class ReleasedDraft(val text: String, val needsReview: Boolean) {
+        override fun toString() = "ReleasedDraft(redacted)"
+    }
+    private class RestoredCommandDraft(val commandId: String, val text: String) {
+        override fun toString() = "RestoredCommandDraft(redacted)"
+    }
+    private val releasedDrafts = linkedMapOf<QuestionChatBindingKey, ReleasedDraft>()
+    private var restoredCommandDraft: RestoredCommandDraft? = null
+    private var healthyStreamJob: Job? = null
     private var eventConnection: QuestionChatEventConnection? = null
 
     val state: StateFlow<QuestionChatOwnerState> = mutableState.asStateFlow()
@@ -150,11 +160,12 @@ open class QuestionChatOwner(
         restorePendingDraft()
         mutableState.value.key?.let { oldKey ->
             if (!mutableState.value.terminal && mutableState.value.draftText.isNotEmpty()) {
-                releasedDrafts[oldKey] = mutableState.value.draftText
+                releasedDrafts[oldKey] = ReleasedDraft(mutableState.value.draftText, mutableState.value.draftNeedsReview)
                 while (releasedDrafts.size > 8) releasedDrafts.remove(releasedDrafts.keys.first())
             }
         }
-        val restoredDraft = releasedDrafts.remove(key).orEmpty()
+        val restoredDraft = releasedDrafts.remove(key)
+        restoredCommandDraft = null
         val isForeground = mutableState.value.isForeground
         generation += 1
         cancelActiveWork()
@@ -162,8 +173,8 @@ open class QuestionChatOwner(
         mutableState.value = QuestionChatOwnerState(
             key = key,
             isForeground = isForeground,
-            draftText = restoredDraft,
-            draftNeedsReview = restoredDraft.isNotEmpty()
+            draftText = restoredDraft?.text.orEmpty(),
+            draftNeedsReview = restoredDraft?.needsReview ?: false
         )
         if (key != null && isForeground) {
             startProbe(key, generation)
@@ -173,13 +184,13 @@ open class QuestionChatOwner(
     open fun dispatch(intent: QuestionChatIntent) = reduce {
         when (intent) {
             is QuestionChatIntent.SetForeground -> {
+                if (intent.foreground) expireRetryIfNeeded()
                 val current = mutableState.value
                 if (current.isForeground == intent.foreground) return@reduce
                 mutableState.value = current.copy(isForeground = intent.foreground)
                 val key = current.key ?: return@reduce
                 if (current.terminal) return@reduce
                 if (intent.foreground) {
-                    reconnectCount = 0
                     if (current.knownStarted) startSynchronize(key, generation) else startProbe(key, generation)
                 } else {
                     // A bounded dispatched command can finish through rotation/app switching.
@@ -234,6 +245,7 @@ open class QuestionChatOwner(
         generation += 1
         cancelActiveWork()
         releasedDrafts.clear()
+        restoredCommandDraft = null
         mutableState.value = QuestionChatOwnerState()
     }
 
@@ -339,6 +351,8 @@ open class QuestionChatOwner(
         if (mutableState.value.requiresExplicitStart) return
         reconnectJob?.cancel()
         reconnectJob = null
+        healthyStreamJob?.cancel()
+        healthyStreamJob = null
         synchronizeAttempt += 1 // Invalidate callbacks before cancellation/close.
         synchronizeJob?.cancel()
         synchronizeJob = null
@@ -385,6 +399,9 @@ open class QuestionChatOwner(
                                 else -> QuestionChatConnectionState.ONLINE
                             }
                         )
+                        // delay() is based on uptime; recheck the sleep-aware clock
+                        // before exposing a retry after a long device suspension.
+                        expireRetryIfNeeded()
                         mutableState.value = mutableState.value.copy(
                             session = synchronizedSession,
                             pendingCommand = mutableState.value.pendingCommand?.let {
@@ -395,8 +412,15 @@ open class QuestionChatOwner(
                         if (synchronizedSession.connection == QuestionChatConnectionState.ONLINE) {
                             if (mutableState.value.pendingCommand?.phase == QuestionChatCommandPhase.RETRYABLE)
                                 mutableState.value = mutableState.value.copy(actionMessage = "Command outcome unknown. Retry or Discard.")
-                            reconnectCount = 0
+                            healthyStreamJob?.cancel()
+                            healthyStreamJob = launchTracked {
+                                delay(30_000)
+                                reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) {
+                                    if (mutableState.value.session?.connection == QuestionChatConnectionState.ONLINE) reconnectCount = 0
+                                }
+                            }
                             clearFinishedStop()
+                            clearConfirmedRestoredDraft(applied.snapshot)
                         }
                         scheduleRenderedAssistantMessageParses(key, expectedGeneration, applied.snapshot)
                         if (applied.requiresResync) {
@@ -512,6 +536,8 @@ open class QuestionChatOwner(
 
     private fun scheduleReconnect(key: QuestionChatBindingKey, expectedGeneration: Long) {
         if (!isCurrent(key, expectedGeneration) || !canWork() || reconnectJob?.isActive == true) return
+        healthyStreamJob?.cancel()
+        healthyStreamJob = null
         synchronizeAttempt += 1 // Fence callbacks before closing the old stream or call.
         synchronizeJob?.cancel()
         eventConnection?.close()
@@ -557,7 +583,7 @@ open class QuestionChatOwner(
         // Stop of the authoritative turn takes priority over an uncertain Send/Steer.
         discardPendingCommand()
         dispatchCommand(key, expectedGeneration, QuestionChatPendingCommand(newCommandId(), null,
-            firstDispatchMs = monotonicMillis()))
+            firstDispatchMs = monotonicMillis(), targetTurnId = turnId(session.snapshot)))
     }
 
     private fun dispatchCommand(key: QuestionChatBindingKey, expectedGeneration: Long, command: QuestionChatPendingCommand) {
@@ -602,13 +628,12 @@ open class QuestionChatOwner(
                         is QuestionChatCommandResult.Unavailable -> {
                             if (isTerminalError(response.error)) becomeTerminal(response.error)
                             else if (response.error.code in setOf(QuestionChatAvailabilityCode.COMMAND_TIMEOUT,
-                                    QuestionChatAvailabilityCode.EXTENSION_OFFLINE, QuestionChatAvailabilityCode.RUNTIME_FAILURE)) {
+                                    QuestionChatAvailabilityCode.EXTENSION_OFFLINE)) {
                                 ambiguousCommand(key, expectedGeneration, command)
                             } else {
                                 discardPendingCommand()
                                 mutableState.value = mutableState.value.copy(
                                     actionUnavailable = response.error, actionMessage = response.error.message)
-                                if (response.error.code == QuestionChatAvailabilityCode.EXTENSION_OFFLINE) scheduleReconnect(key, expectedGeneration)
                             }
                         }
                     }
@@ -642,6 +667,7 @@ open class QuestionChatOwner(
             draft.endsWith("\n\n$text") -> draft
             else -> "$draft\n\n$text".take(16_002)
         }
+        restoredCommandDraft = RestoredCommandDraft(command.clientCommandId, text)
         mutableState.value = mutableState.value.copy(draftText = restored, draftNeedsReview = true)
     }
 
@@ -673,12 +699,29 @@ open class QuestionChatOwner(
         }
     }
 
+    private fun turnId(snapshot: QuestionChatSnapshot): String? =
+        snapshot.messages.filterIsInstance<QuestionChatMessage.User>().lastOrNull()?.id
+
+    private fun clearConfirmedRestoredDraft(snapshot: QuestionChatSnapshot) {
+        val restored = restoredCommandDraft ?: return
+        if (snapshot.messages.none { it is QuestionChatMessage.User && it.id == restored.commandId }) return
+        val current = mutableState.value
+        val draft = when {
+            current.draftText == restored.text -> ""
+            current.draftText.endsWith("\n\n${restored.text}") -> current.draftText.removeSuffix("\n\n${restored.text}")
+            else -> current.draftText
+        }
+        mutableState.value = current.copy(draftText = draft, draftNeedsReview = false)
+        restoredCommandDraft = null
+    }
+
     private fun clearFinishedStop() {
         val current = mutableState.value
         if (current.session?.connection == QuestionChatConnectionState.ONLINE &&
-            current.session.snapshot.state !in setOf(QuestionChatState.GENERATING, QuestionChatState.STOPPING) &&
             current.pendingCommand != null && current.pendingCommand.message == null &&
-            current.pendingCommand.phase != QuestionChatCommandPhase.IN_FLIGHT) {
+            current.pendingCommand.phase != QuestionChatCommandPhase.IN_FLIGHT &&
+            (current.session.snapshot.state !in setOf(QuestionChatState.GENERATING, QuestionChatState.STOPPING) ||
+                current.pendingCommand.targetTurnId != turnId(current.session.snapshot))) {
             discardPendingCommand()
         }
     }
@@ -718,6 +761,7 @@ open class QuestionChatOwner(
                     session = session.copy(snapshot = updatedSnapshot)
                 )
                 clearFinishedStop()
+                clearConfirmedRestoredDraft(updatedSnapshot)
                 scheduleRenderedAssistantMessageParses(key, expectedGeneration, updatedSnapshot)
             }
         }
@@ -858,6 +902,7 @@ open class QuestionChatOwner(
         synchronizeJob = null
         bootstrapJob = null
         reconnectJob = null
+        healthyStreamJob = null
         eventConnection?.close()
         eventConnection = null
         mutableIdle.value = activeJobs.isEmpty()

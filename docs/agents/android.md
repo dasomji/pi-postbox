@@ -60,6 +60,7 @@ Send and Steer share one unresolved operation. An authoritative running turn kee
 Stop available alongside Steer, even while a Send is unresolved; Stop supersedes
 that Send and restores its text for review. UUID command IDs survive only in a
 single bounded RAM retry slot (8,000 characters for Send/Steer, ID only for Stop).
+A runtime failure releases the slot with a reviewable draft; it is not replayed.
 An ACK changes feedback, never transcript or lifecycle; its optional `turn`/`steer`
 mode comes from the server. Missing/future modes mean accepted with unknown mode.
 Unmatched ACK IDs release the slot, restore the draft and resynchronize.
@@ -67,14 +68,19 @@ Unmatched ACK IDs release the slot, restore the draft and resynchronize.
 Ambiguous outcomes synchronize before offering explicit same-ID Retry. Retry and
 Discard identify the operation and preview its text. Discard, a definitive Retry
 rejection, or expiry returns the text to the draft with a warning that it may have
-been sent. The four-minute retry deadline uses a monotonic clock from **first**
-dispatch and is never extended by retry, pause or rotation; it expires before the
-server/extension default five-minute dedupe lifetime. No command replays
-implicitly. A completed authoritative turn clears an unconfirmed Stop.
+been sent. The four-minute retry deadline uses Android `SystemClock.elapsedRealtime()`
+from **first** dispatch, so deep sleep counts toward expiry. Retry, foreground
+entry and fresh-snapshot promotion each check the elapsed deadline independently
+of the uptime-based coroutine delay. Retry, pause and rotation never extend it;
+it expires before the server/extension default five-minute dedupe lifetime. No command replays
+implicitly. A completed or changed authoritative turn clears an unconfirmed Stop;
+a Stop retry is scoped to the latest user-message identity observed at dispatch.
 
 Key changes retain only bounded text drafts for up to eight released Question
 keys in RAM (at most 16,002 characters each when restoring alongside a newer draft);
-command IDs and transcripts are released. A combined draft must be shortened to
+command IDs and transcripts are released. Plain unsent drafts retain their ordinary
+status rather than acquiring an unconfirmed-send warning. A restored superseded
+Send/Steer draft clears when a user message with its command ID is observed. A combined draft must be shortened to
 8,000 characters before sending. Disposal and process recreation retain no local
 Chat state. Terminal state blocks probe, activation, resume, parse and late ACK
 work even when no snapshot exists yet. Owner/command diagnostic strings redact
@@ -82,8 +88,9 @@ private data.
 
 EOF, failure and invalid/gapped frames close the old stream before reconnect.
 Consecutive failed retries wait 0.5, 1, 2, 4 and 8 seconds, then require explicit
-Retry. Reaching ONLINE through a fresh snapshot resets that budget even for an
-idle Chat; backgrounding cancels the delay. A `chat_not_started` result requires
+Retry. An ONLINE snapshot alone does not reset that budget: the stream must remain
+online for 30 seconds or deliver a live runtime event. Rapid snapshot/EOF cycles
+therefore exhaust the budget. Backgrounding cancels the delay. A `chat_not_started` result requires
 explicit **Start Chat**; discovery/reconnect cannot silently create a new runtime.
 Stream opening has a 10-second deadline and the fresh snapshot has a 15-second
 deadline. A 64-event synchronization buffer forces resynchronization on overflow.
