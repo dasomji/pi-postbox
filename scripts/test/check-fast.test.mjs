@@ -28,6 +28,8 @@ function selectionFixture() {
     execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
   for (const file of [
     "check-fast.mjs",
+    "repository-readers.mjs",
+    "check-repository-readers.mjs",
     "check-protocol-discipline.mjs",
     "protocol-discipline.mjs",
   ])
@@ -92,7 +94,7 @@ test("docs-only changes discover and execute documentation-reading Vitest files"
   try {
     f.put(
       "packages/server/test/newDocsReader.test.ts",
-      `import {test} from 'vitest'; import {readFileSync} from 'node:fs'; test('docs',()=>{readFileSync('README.md');throw Error('docs reader selected');});`,
+      `// postbox:reads-repository\nimport {test} from 'vitest'; import {readFileSync} from 'node:fs'; test('docs',()=>{readFileSync('README.md');throw Error('docs reader selected');});`,
     );
     const p = f.run("README.md", "# Fixture\n", "# Updated\n");
     assert.notEqual(p.status, 0, p.stdout + p.stderr);
@@ -127,7 +129,7 @@ test("Android-only changes execute package filesystem readers from the index", (
     const reader = "packages/server/test/androidReader.test.ts";
     f.put(
       reader,
-      `import {test} from 'vitest'; import {readdirSync} from 'node:fs'; test('reader',()=>{readdirSync('apps/android');throw Error('package reader selected');});`,
+      `// postbox:reads-repository\nimport {test} from 'vitest'; import {readdirSync} from 'node:fs'; test('reader',()=>{readdirSync('apps/android');throw Error('package reader selected');});`,
     );
     const p = f.run(
       "apps/android/app/src/main/Example.kt",
@@ -182,7 +184,7 @@ test("source edits execute source-scanning tests even when related tests pass", 
     );
     f.put(
       "packages/server/test/packageDocs.test.ts",
-      `import {test} from 'vitest'; import {readFileSync} from 'node:fs'; test('static',()=>{readFileSync('packages/server/src/value.ts');throw Error('static reader selected');});`,
+      `// postbox:reads-repository\nimport {test} from 'vitest'; import {readFileSync} from 'node:fs'; test('static',()=>{readFileSync('packages/server/src/value.ts');throw Error('static reader selected');});`,
     );
     const p = f.run(
       "packages/server/src/value.ts",
@@ -208,6 +210,8 @@ test("real hook checks indexed bytes, blocks a bad commit, and preserves partial
     });
     for (const file of [
       "check-fast.mjs",
+      "repository-readers.mjs",
+      "check-repository-readers.mjs",
       "check-docs.mjs",
       "lint.mjs",
       "check-protocol-discipline.mjs",
@@ -310,5 +314,62 @@ test("real hook checks indexed bytes, blocks a bad commit, and preserves partial
     assert.ok(index.length > 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unmarked repository readers fail even on docs-only changes", () => {
+  const f = selectionFixture();
+  try {
+    f.put(
+      "packages/server/test/unmarked.test.ts",
+      `import {readFileSync} from 'node:fs'; readFileSync('README.md');`,
+    );
+    const p = f.run("README.md", "# Fixture\n", "# Updated\n");
+    assert.notEqual(p.status, 0, p.stdout + p.stderr);
+    assert.match(p.stdout + p.stderr, /repository reader requires/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("docs-only changes omit declared temporary-file readers", () => {
+  const f = selectionFixture();
+  try {
+    f.put(
+      "packages/server/test/temporary.test.ts",
+      `// postbox:reads-fixtures-only -- reads only mkdtemp fixtures.\nimport {test} from 'vitest'; import {readFileSync} from 'node:fs'; test('temp',()=>{throw Error('temporary reader must not run');});`,
+    );
+    const p = f.run("README.md", "# Fixture\n", "# Updated\n");
+    assert.equal(p.status, 0, p.stdout + p.stderr);
+    assert.doesNotMatch(p.stdout + p.stderr, /temporary reader must not run/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("unclassified filesystem reads select broad gates, including for docs", () => {
+  const f = selectionFixture();
+  try {
+    const pkg = JSON.parse(readFileSync(join(f.root, "package.json"), "utf8"));
+    pkg.workspaces = ["packages/*", "apps/*"];
+    f.put(
+      "apps/web/package.json",
+      '{"name":"@pi-postbox/web","scripts":{"check":"node -e 0"}}',
+    );
+    pkg.scripts.test = `node -e "throw Error('broad suite selected')"`;
+    f.put("package.json", JSON.stringify(pkg));
+    f.put(
+      "packages/protocol/package.json",
+      '{"name":"@pi-postbox/protocol","scripts":{"build":"node -e 0"}}',
+    );
+    f.put(
+      "packages/server/test/uncertain.test.ts",
+      `import {readFileSync} from 'node:fs'; export const read = path => readFileSync(path);`,
+    );
+    const p = f.run("README.md", "# Fixture\n", "# Updated\n");
+    assert.notEqual(p.status, 0, p.stdout + p.stderr);
+    assert.match(p.stdout + p.stderr, /broad suite selected/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
   }
 });

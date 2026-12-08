@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- all read paths belong to mkdtemp fixtures and their private runtime/fork directories.
 import { SessionManager, type CreateAgentSessionOptions, type CreateAgentSessionResult, type PromptOptions } from "@earendil-works/pi-coding-agent";
 import { rmSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

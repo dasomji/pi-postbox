@@ -12,6 +12,7 @@ import {
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { join, dirname, resolve } from "node:path";
 let temporary;
 const started = performance.now();
@@ -100,17 +101,19 @@ try {
   }
   const npm = (...args) => run("npm", ["run", ...args]);
   const paths = changed.length ? changed : present;
-  // File reads are invisible to Vitest's import graph. Discover from indexed
-  // tests, including future readers; conservatively include filesystem readers
-  // even when their documentation paths are computed or hidden in a helper.
+  // Load the guard from exported indexed bytes, even when the hook bootstraps
+  // this standalone runner outside the checkout.
   const tests = present.filter((p) =>
     /^(?:packages|apps)\/.*\.test\.ts$/.test(p),
   );
-  const readerTests = tests.filter((p) =>
-    /readFile|readdir|createReadStream|statSync|existsSync|README\.md|docs\/|apps\/android/.test(
-      readFileSync(join(snapshot, p), "utf8"),
-    ),
+  const { repositoryReaders } = await import(
+    pathToFileURL(join(snapshot, "scripts/repository-readers.mjs")).href
   );
+  const { readers: readerTests, uncertain } = repositoryReaders(tests, (p) =>
+    readFileSync(join(snapshot, p), "utf8"),
+  );
+  if (uncertain.length)
+    console.log("Unclassified filesystem access: broader gates:", ...uncertain);
   let built = false;
   const build = () => {
     if (!built) npm("build");
@@ -130,9 +133,13 @@ try {
   if (selected.length) npm("lint", "--", ...selected);
   run(process.execPath, ["scripts/check-protocol-discipline.mjs", "--staged"]);
   const docsOnly =
+    !uncertain.length &&
     changed.length > 0 &&
     changed.every(
-      (p) => /\.md$/i.test(p) && !/(?:^|\/)(?:AGENTS|CLAUDE)\.md$/.test(p),
+      (p) =>
+        presentSet.has(p) &&
+        /\.md$/i.test(p) &&
+        !/(?:^|\/)(?:AGENTS|CLAUDE)\.md$/.test(p),
     );
   if (docsOnly) {
     npm("lint:docs");
@@ -144,6 +151,7 @@ try {
         p,
       );
     const broad =
+      uncertain.length > 0 ||
       !changed.length ||
       paths.some((p) => !known(p)) ||
       paths.some((p) => !presentSet.has(p));

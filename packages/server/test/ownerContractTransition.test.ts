@@ -1,3 +1,4 @@
+// postbox:reads-repository
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";

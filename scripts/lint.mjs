@@ -15,6 +15,7 @@ function run(name, args) {
   if (p.error) throw p.error;
   if (p.status !== 0) process.exit(p.status ?? 1);
 }
+run("scripts/check-repository-readers.mjs", []);
 if (files.includes(".githooks/pre-commit")) {
   const shell = spawnSync("sh", ["-n", ".githooks/pre-commit"], {
     stdio: "inherit",

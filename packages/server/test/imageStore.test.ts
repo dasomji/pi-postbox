@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- directory listings use the mkdtemp image store fixture.
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";

@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- config and lock reads use mkdtemp fixture paths.
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
