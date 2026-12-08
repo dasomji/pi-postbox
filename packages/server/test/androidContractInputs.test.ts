@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,6 +7,8 @@ import {
   listProtocolSourceModules,
   readServerPackageVersion
 } from "../../../scripts/android-contract-inputs.mjs";
+
+const { version: packageVersion } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const root = resolve(import.meta.dirname, "../../..");
 
@@ -29,6 +32,6 @@ describe("Android contract generator inputs", () => {
   });
 
   it("reads the health fixture version from the server package manifest", async () => {
-    await expect(readServerPackageVersion(root)).resolves.toBe("0.5.24");
+    await expect(readServerPackageVersion(root)).resolves.toBe(packageVersion);
   });
 });

@@ -13,6 +13,9 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 const source = resolve(import.meta.dirname, "../..");
+const { version: packageVersion } = JSON.parse(
+  readFileSync(join(source, "package.json"), "utf8"),
+);
 // Exercise the real CLI with real Git/index and Vitest. Other npm gates are
 // inert fixture commands so a skipped test is observable as a false success.
 function selectionFixture() {
@@ -48,10 +51,13 @@ function selectionFixture() {
     }),
   );
   put("packages/protocol/package.json", '{"name":"@pi-postbox/protocol"}');
-  put("packages/server/package.json", '{"version":"0.5.8"}');
+  put(
+    "packages/server/package.json",
+    JSON.stringify({ version: packageVersion }),
+  );
   put(
     "packages/protocol/fixtures/android/contract.json",
-    '{"fixtures":{"health":{"version":"0.5.8"}}}',
+    JSON.stringify({ fixtures: { health: { version: packageVersion } } }),
   );
   put("vitest.config.mjs", 'export default {test:{include:["**/*.test.ts"]}};');
   put("README.md", "# Fixture\n");
@@ -231,11 +237,12 @@ test("real hook checks indexed bytes, blocks a bad commit, and preserves partial
     );
     writeFileSync(
       join(root, "packages/server/package.json"),
-      '{"version":"0.5.8"}\n',
+      JSON.stringify({ version: packageVersion }) + "\n",
     );
     writeFileSync(
       join(root, "packages/protocol/fixtures/android/contract.json"),
-      '{"fixtures":{"health":{"version":"0.5.8"}}}\n',
+      JSON.stringify({ fixtures: { health: { version: packageVersion } } }) +
+        "\n",
     );
     writeFileSync(join(root, "README.md"), "# Fixture\n");
     writeFileSync(join(root, ".gitignore"), "node_modules\n");

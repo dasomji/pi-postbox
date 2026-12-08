@@ -1,6 +1,6 @@
 {
   "name": "@wienerberliner/pi-postbox",
-  "version": "0.5.24",
+  "version": "0.5.25",
   "description": "Pi Postbox extension and web service for remote human decision handoffs.",
   "license": "MIT",
   "type": "module",
@@ -27,14 +27,16 @@
     "generate:android-protocol-contract": "npm run build -w @pi-postbox/protocol && node scripts/generate-android-protocol-contract.mjs",
     "check:android-protocol-contract": "npm run build -w @pi-postbox/protocol && node scripts/generate-android-protocol-contract.mjs --check",
     "prepack": "npm run build",
-    "lint": "node scripts/lint.mjs",
+    "lint": "npm run version:check && node scripts/lint.mjs",
     "lint:docs": "node scripts/check-docs.mjs",
     "check:fast": "node scripts/check-fast.mjs",
     "check:full": "node scripts/check-full.mjs",
     "check:android": "node scripts/check-android.mjs",
     "verify:app": "node scripts/verify-app.mjs",
     "hooks:install": "node scripts/install-hooks.mjs",
-    "test:scripts": "node --test scripts/test/*.test.mjs"
+    "test:scripts": "node --test scripts/test/*.test.mjs",
+    "version:set": "node scripts/version-set.mjs",
+    "version:check": "node scripts/version-check.mjs"
   },
   "bin": {
     "pi-postbox-server": "packages/server/dist/cli.js"

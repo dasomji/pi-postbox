@@ -7,10 +7,12 @@
 - [Doors](docs/agents/doors.md), [ADRs](docs/adr/) and [out of scope](docs/out-of-scope/): review boundaries and decisions.
 - [README](README.md), [configuration](docs/configuration.md) and [deployment](docs/deployment.md): product/operator contracts.
 
-Every repository change must bump the project version in the same change, keeping
-root, workspace packages and lockfile metadata synchronized. Never reuse a version
-for different repository states. Running health/status must identify the exact
-executable build; a checkout ID or static protocol version is insufficient.
+Bump the project version once per PR relative to its base branch; bump again only
+if the previous version was already published or handed over for testing. Use
+`npm run version:set <x.y.z>`; keep root, workspace packages and lockfile metadata
+synchronized. Never reuse a version for different repository states. Running
+health/status must identify the exact executable build; a checkout ID or static
+protocol version is insufficient.
 
 After protocol, server, extension or generated-output changes, rebuild and restart
 the checkout development server before manual or agent verification. Prove its

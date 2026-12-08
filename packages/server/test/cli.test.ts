@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { PROTOCOL_VERSION, ServerProfileMetadataRecordSchema } from "@pi-postbox/protocol";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,6 +14,9 @@ import {
 } from "../src/cli.js";
 
 const apps: Array<{ close(): Promise<void> }> = [];
+
+const { version: packageVersion } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+
 const tempDirs: string[] = [];
 
 afterEach(async () => {
@@ -30,8 +34,8 @@ describe("pi-postbox-server profile CLI", () => {
       databasePath: join(process.env.HOME!, ".pi-postbox", "postbox.sqlite"),
       metadataPath: join(process.env.HOME!, ".pi-postbox", "active-local", "server.json"),
       tailscaleEnabled: true,
-      version: "0.5.24",
-      buildId: expect.stringMatching(/^0\.5\.24\+sha256\.[a-f0-9]{16}$/)
+      version: packageVersion,
+      buildId: expect.stringMatching(new RegExp(`^${packageVersion.replaceAll(".", "\\.")}\\+sha256\\.[a-f0-9]{16}$`))
     });
   });
 

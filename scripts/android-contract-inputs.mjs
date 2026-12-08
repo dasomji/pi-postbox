@@ -50,3 +50,8 @@ export async function readServerPackageVersion(root) {
   }
   return manifest.version;
 }
+
+// Shared by full contract generation and release-only fixture regeneration.
+export function serverContractIdentity(version) {
+  return { version, buildId: `${version}+contract` };
+}

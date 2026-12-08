@@ -1,10 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, cpSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  cpSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 const source = resolve(import.meta.dirname, "../..");
+const { version: packageVersion } = JSON.parse(
+  readFileSync(join(source, "package.json"), "utf8"),
+);
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "postbox-discipline-test-"));
   const git = (...args) =>
@@ -22,10 +32,13 @@ function fixture() {
   git("init", "-q");
   git("config", "user.email", "test@example.invalid");
   git("config", "user.name", "Test");
-  put("packages/server/package.json", '{"version":"0.5.8"}');
+  put(
+    "packages/server/package.json",
+    JSON.stringify({ version: packageVersion }),
+  );
   put(
     "packages/protocol/fixtures/android/contract.json",
-    '{"fixtures":{"health":{"version":"0.5.8"}}}',
+    JSON.stringify({ fixtures: { health: { version: packageVersion } } }),
   );
   put(
     "packages/protocol/src/health.ts",

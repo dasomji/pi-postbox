@@ -1,8 +1,11 @@
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRuntimeBuildId } from "../src/runtimeIdentity.js";
+
+const { version: packageVersion } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -17,11 +20,11 @@ describe("server runtime build identity", () => {
     await writeFile(join(runtimeDir, "cli.js"), "export const value = 1;\n");
     await writeFile(join(runtimeDir, "nested", "app.js"), "export const app = true;\n");
 
-    const first = createRuntimeBuildId("1.2.3", runtimeDir);
-    expect(first).toMatch(/^1\.2\.3\+sha256\.[a-f0-9]{16}$/);
-    expect(createRuntimeBuildId("1.2.3", runtimeDir)).toBe(first);
+    const first = createRuntimeBuildId(packageVersion, runtimeDir);
+    expect(first).toMatch(new RegExp(`^${packageVersion.replaceAll(".", "\\.")}\\+sha256\\.[a-f0-9]{16}$`));
+    expect(createRuntimeBuildId(packageVersion, runtimeDir)).toBe(first);
 
     await writeFile(join(runtimeDir, "nested", "app.js"), "export const app = false;\n");
-    expect(createRuntimeBuildId("1.2.3", runtimeDir)).not.toBe(first);
+    expect(createRuntimeBuildId(packageVersion, runtimeDir)).not.toBe(first);
   });
 });
