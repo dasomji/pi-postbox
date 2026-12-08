@@ -10,9 +10,9 @@ import kotlinx.serialization.json.Json
 
 /** The normalized URL is a stable server ID, also preserving pre-multi-server encrypted draft keys. */
 @Serializable
-data class ConfiguredServer(val baseUrl: String, val label: String = "") {
+data class ConfiguredServer(val baseUrl: String, val label: String = "", val instanceId: String? = null) {
     val id: String get() = baseUrl
-    val displayName: String get() = label.ifBlank { URI(baseUrl).authority ?: baseUrl }
+    val displayName: String get() = label.ifBlank { runCatching { URI(baseUrl).authority }.getOrNull() ?: "Postbox server" }
     fun key(localId: String): String = ServerQuestionKey(id, localId).encoded
 }
 
@@ -41,19 +41,31 @@ class SharedPreferencesServerListStore(private val preferences: SharedPreference
 
     @Synchronized
     override fun load(): List<ConfiguredServer> {
-        val stored = preferences.getString("verified_servers", null)
-        if (stored != null) return Json.decodeFromString(ListSerializer(ConfiguredServer.serializer()), stored)
-        val migrated = migrateLegacyServer(preferences.getString("verified_server_url", null))
+        val stored = runCatching { preferences.getString("verified_servers", null) }.onFailure { logStorageFailure() }.getOrNull()
+        if (stored != null) {
+            runCatching { Json.decodeFromString(ListSerializer(ConfiguredServer.serializer()), stored) }
+                .onSuccess { return it.filter { server -> validSavedUrl(server.baseUrl) }.distinctBy { server -> server.id } }
+                .onFailure { logStorageFailure() }
+        }
+        val legacy = runCatching { preferences.getString("verified_server_url", null) }.onFailure { logStorageFailure() }.getOrNull()
+        val migrated = migrateLegacyServer(legacy?.takeIf(::validSavedUrl))
         save(migrated)
         return migrated
     }
 
     @Synchronized
     override fun save(servers: List<ConfiguredServer>) {
-        check(preferences.edit().putString("verified_servers", Json.encodeToString(
+        val saved = runCatching { preferences.edit().putString("verified_servers", Json.encodeToString(
             ListSerializer(ConfiguredServer.serializer()), servers.distinctBy { it.id }
-        )).commit()) { "Could not save servers" }
+        )).commit() }.getOrDefault(false)
+        if (!saved) logStorageFailure()
     }
+    private fun validSavedUrl(url: String) =
+        dev.pi.postbox.onboarding.ServerUrlNormalizer.normalize(url) is dev.pi.postbox.onboarding.ServerUrlValidationResult.Valid
+    private fun logStorageFailure() {
+        runCatching { android.util.Log.w("PostboxServers", "Could not read or persist the server list; using available safe state.") }
+    }
+
 }
 
 fun migrateLegacyServer(baseUrl: String?): List<ConfiguredServer> =

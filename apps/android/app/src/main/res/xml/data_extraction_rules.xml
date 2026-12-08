@@ -3,8 +3,10 @@
     <cloud-backup>
         <!-- Question answer drafts are sensitive and bound to a device-local Keystore key. -->
         <exclude domain="root" path="no_backup/question_drafts_v1" />
+        <exclude domain="sharedpref" path="postbox_fcm_unregistrations.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="root" path="no_backup/question_drafts_v1" />
+        <exclude domain="sharedpref" path="postbox_fcm_unregistrations.xml" />
     </device-transfer>
 </data-extraction-rules>

@@ -62,7 +62,7 @@ class UnifiedQuestionInbox(initialWorkflows: List<Pair<ConfiguredServer, Questio
                 item.copy(requestId = source.key(item.requestId), sessionId = source.key(item.sessionId),
                     serverLabel = source.displayName.takeIf { showLabels },
                     decisionAvailable = model.state.connectionState == QuestionConnectionState.CONNECTED)
-            } }.sortedBy { it.createdAt },
+            } }.sortedWith(questionListPriorityComparator),
             visibleQuestion = selected.visibleQuestion?.copy(requestId = qualify(selected.visibleQuestion.requestId),
                 sessionId = qualify(selected.visibleQuestion.sessionId), serverLabel = server?.displayName?.takeIf { showLabels }),
             questionChat = selected.questionChat?.let { it.copy(key = it.key.copy(requestId = qualify(it.key.requestId))) },
@@ -97,6 +97,9 @@ class UnifiedQuestionInbox(initialWorkflows: List<Pair<ConfiguredServer, Questio
     fun dismissQuestion(key: String) {
         val decoded = ServerQuestionKey.decode(key) ?: return
         workflows.firstOrNull { it.first.id == decoded.serverId }?.second?.dismissQuestion(decoded.requestId)
+    }
+    fun advanceAfterAnswer(answeredKey: String? = null) {
+        state.pendingQuestions.firstOrNull { it.requestId != answeredKey }?.let { selectQuestion(it.requestId) } ?: showQueue()
     }
     fun refresh() = workflows.forEach { it.second.refreshQuestions() }
     fun start() {

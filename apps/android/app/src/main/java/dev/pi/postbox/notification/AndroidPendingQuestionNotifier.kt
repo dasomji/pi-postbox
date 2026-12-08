@@ -44,16 +44,17 @@ class AndroidPendingQuestionNotifier(
 
     /** Preserve other servers' pending IDs, including an offline server's last known queue. */
     fun reconcileServer(server: dev.pi.postbox.server.ConfiguredServer, pendingRequestIds: Set<String>) {
-        synchronized(SERVER_NOTIFICATION_LOCK) {
-            val previous = runCatching {
-                notificationManager.activeNotifications.firstOrNull { it.id == PENDING_SUMMARY_NOTIFICATION_ID }
-                    ?.notification?.extras?.getStringArray(EXTRA_PENDING_REQUEST_IDS)?.toSet().orEmpty()
-            }.getOrDefault(emptySet())
-            reconcilePendingRequests(mergeServerPendingIds(previous, server, pendingRequestIds))
+        synchronized(PendingNotificationLedger.lock) {
+            val pendingTokens = PendingNotificationLedger.forContext(context).replace(server.id, pendingRequestIds)
+            reconcilePendingRequests(pendingTokens)
         }
     }
 
-    fun removeServer(server: dev.pi.postbox.server.ConfiguredServer) = reconcileServer(server, emptySet())
+    fun removeServer(server: dev.pi.postbox.server.ConfiguredServer) {
+        reconcileServer(server, emptySet())
+        cancelProtocolMismatch(server.id)
+        dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context).remove(server.id)
+    }
 
     fun postAll(notifications: List<PendingQuestionNotification>) {
         notifications.forEach { notification -> post(notification) }
@@ -67,7 +68,7 @@ class AndroidPendingQuestionNotifier(
 
         try {
             notificationManager.notify(
-                notification.requestId,
+                opaqueNotificationKey(notification.requestId),
                 notification.notificationId(),
                 Notification.Builder(context, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_postbox_notification)
@@ -85,114 +86,71 @@ class AndroidPendingQuestionNotifier(
         }
     }
 
-    fun cancel(requestId: String) {
-        notificationManager.cancel(requestId, requestId.hashCode())
-        notificationManager.cancel(requestId.hashCode())
-    }
-
-    fun cancelProtocolMismatch() {
-        notificationManager.cancel(PROTOCOL_MISMATCH_NOTIFICATION_ID)
+    fun cancelProtocolMismatch(serverId: String) {
+        notificationManager.cancel("mismatch:${opaqueNotificationKey(serverId)}", PROTOCOL_MISMATCH_NOTIFICATION_ID)
     }
 
     @SuppressLint("MissingPermission")
-    fun postProtocolMismatch(mismatch: ProtocolMismatch) {
-        if (!permissionController.currentState().toAvailability().canPostNotifications) return
-        ensureChannel()
-        val intent = Intent(context, MainActivity::class.java).apply {
-            action = ACTION_OPEN_PROTOCOL_MISMATCH
-            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            PROTOCOL_MISMATCH_NOTIFICATION_ID,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val safeText = "Supports ${mismatch.supportedVersion}; received ${mismatch.receivedVersionLabel}."
-        try {
-            notificationManager.notify(
-                PROTOCOL_MISMATCH_NOTIFICATION_ID,
-                Notification.Builder(context, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_postbox_notification)
-                    .setContentTitle("Postbox update required")
-                    .setContentText(safeText)
-                    .setStyle(Notification.BigTextStyle().bigText(safeText))
-                    .setContentIntent(pendingIntent)
-                    .setAutoCancel(true)
-                    .build()
-            )
-        } catch (_: SecurityException) {
-            // Notification permission can change between preflight and posting.
-        }
-    }
-
-    /** Reconcile per-Question notifications and the launcher badge against the full pending queue. */
-    fun reconcilePendingRequests(pendingRequestIds: Set<String>) {
-        val pendingNotificationIds = pendingRequestIds.mapTo(hashSetOf()) { it.hashCode() }
-        try {
-            notificationManager.activeNotifications
-                .filter { notification ->
-                    (notification.tag != null && isPendingQuestionNotification(notification.notification.channelId, notification.id) && notification.tag !in pendingRequestIds) ||
-                    (notification.tag == null && shouldCancelDuringPendingReconciliation(
-                        channelId = notification.notification.channelId,
-                        notificationId = notification.id,
-                        pendingNotificationIds = pendingNotificationIds
-                    ))
-                }
-                .forEach { notification -> notificationManager.cancel(notification.tag, notification.id) }
-        } catch (_: SecurityException) {
-            // Notification access can change while the app is running; reconciliation is best-effort.
-        }
-        reconcilePendingSummary(pendingRequestIds)
-    }
-
-    /** Recompute the badge after a resolved push when no authoritative cached queue is available. */
-    fun reconcileResolvedPendingSummary(requestId: String) {
-        val resolvedNotificationId = requestId.hashCode()
-        val resolution = try {
-            val activeNotifications = notificationManager.activeNotifications
-            val summary = activeNotifications.firstOrNull { it.id == PENDING_SUMMARY_NOTIFICATION_ID }?.notification
-            val authoritativePendingIds = summary?.extras
-                ?.getStringArray(EXTRA_PENDING_REQUEST_IDS)
-                ?.toSet()
-            if (authoritativePendingIds != null) {
-                reconcilePendingSummary(authoritativePendingIds - requestId)
-                return
+    fun postProtocolMismatch(server: dev.pi.postbox.server.ConfiguredServer, mismatch: ProtocolMismatch) {
+        synchronized(MISMATCH_NOTIFICATION_LOCK) {
+            val evidence = dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context)
+            evidence.save(server, mismatch)
+            if (!permissionController.currentState().toAvailability().canPostNotifications || !evidence.shouldNotify(server.id)) return
+            ensureChannel()
+            val intent = Intent(context, MainActivity::class.java).apply {
+                action = ACTION_OPEN_PROTOCOL_MISMATCH
+                data = Uri.parse("postbox://protocol-mismatch/${opaqueNotificationKey(server.id)}")
+                putExtra(EXTRA_MISMATCH_KEY, opaqueNotificationKey(server.id))
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
-            pendingSummaryAfterResolvedPush(
-                summaryCount = summary?.number?.takeIf { it > 0 },
-                activePendingNotificationIds = activeNotifications
-                    .filter { isPendingQuestionNotification(it.notification.channelId, it.id) }
-                    .mapTo(hashSetOf()) { it.id },
-                resolvedNotificationId = resolvedNotificationId,
-                resolvedRequestId = requestId,
-                alreadyResolvedRequestIds = summary?.extras
-                    ?.getStringArray(EXTRA_RESOLVED_REQUEST_IDS)
-                    ?.toSet()
-                    .orEmpty()
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                PROTOCOL_MISMATCH_NOTIFICATION_ID,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-        } catch (_: SecurityException) {
-            return
+            val safeText = "Supports ${mismatch.supportedVersion}; received ${mismatch.receivedVersionLabel}."
+            try {
+                notificationManager.notify(
+                    "mismatch:${opaqueNotificationKey(server.id)}",
+                    PROTOCOL_MISMATCH_NOTIFICATION_ID,
+                    Notification.Builder(context, CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_postbox_notification)
+                        .setContentTitle("${server.displayName}: Postbox update required")
+                        .setContentText(safeText)
+                        .setStyle(Notification.BigTextStyle().bigText(safeText))
+                        .setContentIntent(pendingIntent)
+                        .setAutoCancel(true)
+                        .build()
+                )
+                evidence.markNotified(server.id)
+            } catch (_: SecurityException) {
+                // Notification permission can change between preflight and posting.
+            }
         }
-        reconcilePendingSummary(
-            pendingCount = resolution.pendingCount,
-            resolvedRequestIds = resolution.resolvedRequestIds
-        )
     }
 
-    private fun reconcilePendingSummary(pendingRequestIds: Set<String>) {
-        reconcilePendingSummary(
-            pendingCount = pendingRequestIds.size,
-            pendingRequestIds = pendingRequestIds
-        )
+    /** Reconcile against private ledger tokens, even if the summary channel is disabled. */
+    private fun reconcilePendingRequests(pendingTokens: Set<String>) {
+        try {
+            notificationManager.activeNotifications.filter { notification ->
+                isPendingQuestionNotification(notification.notification.channelId, notification.id) &&
+                    notification.tag?.let { tag ->
+                        val token = if (tag.matches(Regex("[0-9a-f]{64}"))) tag else opaqueNotificationKey(tag)
+                        token !in pendingTokens
+                    } != false
+            }.forEach { notification -> notificationManager.cancel(notification.tag, notification.id) }
+        } catch (_: SecurityException) {
+            // Notification access can change while the app is running.
+        }
+        reconcilePendingSummary(pendingTokens)
     }
 
     @SuppressLint("MissingPermission")
     private fun reconcilePendingSummary(
-        pendingCount: Int,
-        pendingRequestIds: Set<String>? = null,
-        resolvedRequestIds: Set<String> = emptySet()
+        pendingTokens: Set<String>
     ) {
+        val pendingCount = pendingTokens.size
         if (pendingCount == 0) {
             notificationManager.cancel(PENDING_SUMMARY_NOTIFICATION_ID)
             return
@@ -214,10 +172,7 @@ class AndroidPendingQuestionNotifier(
                     .setGroupSummary(true)
                     .setNumber(pendingCount)
                     .setExtras(Bundle().apply {
-                        pendingRequestIds?.let { putStringArray(EXTRA_PENDING_REQUEST_IDS, it.sorted().toTypedArray()) }
-                        if (resolvedRequestIds.isNotEmpty()) {
-                            putStringArray(EXTRA_RESOLVED_REQUEST_IDS, resolvedRequestIds.sorted().toTypedArray())
-                        }
+                        putStringArray(EXTRA_PENDING_REQUEST_IDS, pendingTokens.sorted().toTypedArray())
                     })
                     .setOngoing(true)
                     .setOnlyAlertOnce(true)
@@ -293,7 +248,7 @@ class AndroidPendingQuestionNotifier(
     private fun PendingQuestionNotification.notificationId(): Int = requestId.hashCode()
 
     companion object {
-        private val SERVER_NOTIFICATION_LOCK = Any()
+        private val MISMATCH_NOTIFICATION_LOCK = Any()
         const val CHANNEL_ID: String = "pending-postbox-questions"
         const val CHANNEL_NAME: String = "Postbox questions"
         const val CHANNEL_DESCRIPTION: String = "Notifications for newly observed pending Postbox questions."
@@ -303,7 +258,7 @@ class AndroidPendingQuestionNotifier(
         const val PRIVATE_NOTIFICATION_TEXT: String = "Open Postbox to review and answer."
         const val EXTRA_REQUEST_ID: String = "dev.pi.postbox.extra.REQUEST_ID"
         internal const val EXTRA_PENDING_REQUEST_IDS: String = "dev.pi.postbox.extra.PENDING_REQUEST_IDS"
-        internal const val EXTRA_RESOLVED_REQUEST_IDS: String = "dev.pi.postbox.extra.RESOLVED_REQUEST_IDS"
+        const val EXTRA_MISMATCH_KEY = "dev.pi.postbox.extra.MISMATCH_KEY"
         const val ACTION_OPEN_PROTOCOL_MISMATCH: String = "dev.pi.postbox.OPEN_PROTOCOL_MISMATCH"
         const val PROTOCOL_MISMATCH_NOTIFICATION_ID: Int = 0x50524f54
         const val PENDING_SUMMARY_NOTIFICATION_ID: Int = 0x50424f58
@@ -323,37 +278,8 @@ internal fun isPendingQuestionNotification(channelId: String?, notificationId: I
         notificationId != AndroidPendingQuestionNotifier.PROTOCOL_MISMATCH_NOTIFICATION_ID &&
         notificationId != AndroidPendingQuestionNotifier.PENDING_SUMMARY_NOTIFICATION_ID
 
-internal data class PendingSummaryResolution(
-    val pendingCount: Int,
-    val resolvedRequestIds: Set<String>
-)
-
-internal fun pendingSummaryAfterResolvedPush(
-    summaryCount: Int?,
-    activePendingNotificationIds: Set<Int>,
-    resolvedNotificationId: Int,
-    resolvedRequestId: String,
-    alreadyResolvedRequestIds: Set<String>
-): PendingSummaryResolution {
-    val currentCount = summaryCount ?: activePendingNotificationIds.count { it != resolvedNotificationId }
-    if (resolvedRequestId in alreadyResolvedRequestIds) {
-        return PendingSummaryResolution(currentCount, alreadyResolvedRequestIds)
-    }
-    return PendingSummaryResolution(
-        pendingCount = summaryCount?.let { (it - 1).coerceAtLeast(0) } ?: currentCount,
-        resolvedRequestIds = alreadyResolvedRequestIds + resolvedRequestId
-    )
-}
-
 fun Intent.postboxNotificationRequestId(): String? {
     if (action != NotificationTapTarget.ACTION_OPEN_QUESTION) return null
     return getStringExtra(AndroidPendingQuestionNotifier.EXTRA_REQUEST_ID)
         ?: data?.toString()?.let(NotificationTapTarget::requestIdFromDeepLinkUri)
 }
-
-internal fun mergeServerPendingIds(
-    previous: Set<String>, server: dev.pi.postbox.server.ConfiguredServer, pendingIds: Set<String>
-): Set<String> = previous.filterTo(linkedSetOf()) {
-    val key = dev.pi.postbox.server.ServerQuestionKey.decode(it)
-    key != null && key.serverId != server.id
-} + pendingIds.map(server::key)

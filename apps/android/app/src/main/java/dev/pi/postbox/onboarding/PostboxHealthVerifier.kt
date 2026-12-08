@@ -78,7 +78,8 @@ class OkHttpPostboxHealthVerifier(
                     service = health.service,
                     version = health.version,
                     protocolVersion = health.protocolVersion,
-                    buildId = health.buildId
+                    buildId = health.buildId,
+                    instanceId = health.instance?.instanceId
                 )
             }
         } catch (exception: IOException) {
@@ -97,7 +98,8 @@ sealed class HealthVerificationResult {
         val service: String,
         val version: String,
         val protocolVersion: String,
-        val buildId: String
+        val buildId: String,
+        val instanceId: String? = null
     ) : HealthVerificationResult()
 
     data class Rejected(
@@ -124,5 +126,9 @@ private data class PostboxHealthResponse(
     val service: String,
     val version: String,
     val protocolVersion: String,
-    val buildId: String
+    val buildId: String,
+    val instance: HealthInstance? = null
 )
+
+@Serializable
+private data class HealthInstance(val instanceId: String)

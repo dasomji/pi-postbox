@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 
 /**
  * Uploads this device's FCM registration token to the verified Postbox server so the server can
@@ -22,7 +23,7 @@ object PostboxFcmTokenRegistration {
     fun registerIfAvailable(
         context: Context,
         baseUrl: String,
-        registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(),
+        registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(client = boundedPushHttpClient()),
         onProtocolMismatch: (ProtocolMismatch) -> Unit = {}
     ) {
         if (FirebaseApp.getApps(context.applicationContext).isEmpty()) return
@@ -33,12 +34,29 @@ object PostboxFcmTokenRegistration {
     }
 
     fun unregisterIfAvailable(context: Context, baseUrl: String) {
-        if (FirebaseApp.getApps(context.applicationContext).isEmpty()) return
+        val queue = FcmUnregistrationQueue(context)
+        queue.enqueue(baseUrl)
+        retryUnregistrations(context)
+    }
+
+    private var unregistrationRetryJob: kotlinx.coroutines.Job? = null
+    @Synchronized
+    fun retryUnregistrations(context: Context) {
+        if (unregistrationRetryJob?.isActive == true || FirebaseApp.getApps(context.applicationContext).isEmpty()) return
         FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-            scope.launch { runCatching {
-                dev.pi.postbox.protocol.OkHttpPostboxProtocolClient(baseUrl).fetchHealth()
-                OkHttpFcmTokenRegistrar().unregister(baseUrl, token)
-            } }
+            synchronized(this) {
+                if (unregistrationRetryJob?.isActive == true) return@addOnSuccessListener
+                unregistrationRetryJob = scope.launch {
+                    val queue = FcmUnregistrationQueue(context.applicationContext)
+                    while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+                        queue.cancelConfigured(dev.pi.postbox.server.SharedPreferencesServerListStore(context.applicationContext).load())
+                        if (queue.entries().isEmpty()) break
+                        queue.retry(token)
+                        val next = queue.entries().minOfOrNull { it.retryAt } ?: break
+                        kotlinx.coroutines.delay((next - System.currentTimeMillis()).coerceIn(1_000, 300_000))
+                    }
+                }
+            }
         }
     }
 
@@ -49,12 +67,12 @@ object PostboxFcmTokenRegistration {
     fun upload(
         baseUrl: String,
         token: String,
-        registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(),
+        registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(client = boundedPushHttpClient()),
         onProtocolMismatch: (ProtocolMismatch) -> Unit = {}
     ) {
         scope.launch {
             runCatching {
-                dev.pi.postbox.protocol.OkHttpPostboxProtocolClient(baseUrl).fetchHealth()
+                boundedPushProtocolClient(baseUrl).fetchHealth()
                 registrar.register(baseUrl, token)
             }
                 .onFailure { error ->

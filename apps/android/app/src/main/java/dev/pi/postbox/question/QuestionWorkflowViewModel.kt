@@ -55,6 +55,8 @@ class QuestionWorkflowViewModel(
     private val onPendingQuestionNotifications: (List<PendingQuestionNotification>) -> Unit = {},
     private val onPendingRequestIdsObserved: (Set<String>) -> Unit = {},
     private val onProtocolMismatch: (ProtocolMismatch) -> Unit = {},
+    private val recoverProtocolMismatch: Boolean = false,
+    private val onAnswerSubmitted: (String) -> Unit = {},
     private val prefetchedSnapshotProvider: (String) -> StateSnapshot? = { PrefetchedStateSnapshotCache.freshSnapshotFor(it) },
     private val questionChatOwner: QuestionChatOwner = QuestionChatOwner(
         httpClient = OkHttpQuestionChatHttpClient(baseUrl),
@@ -81,6 +83,7 @@ class QuestionWorkflowViewModel(
     private var latestSnapshot: StateSnapshot? = null
     private var streamJob: Job? = null
     private var started = false
+    private var questionChatForeground = false
     private val questionChatShell = QuestionChatWorkspaceShell()
     private var questionChatActivationRequested = false
     private var hasAuthoritativeSnapshot = false
@@ -108,6 +111,7 @@ class QuestionWorkflowViewModel(
         if (started || state.protocolMismatch != null) return
         started = true
         observationActive = true
+        this.questionChatForeground = questionChatForeground
         questionChatOwner.dispatch(QuestionChatIntent.SetForeground(questionChatForeground))
         state = state.copy(isSyncing = true)
 
@@ -164,6 +168,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun setQuestionChatForeground(foreground: Boolean) {
+        questionChatForeground = foreground
         questionChatOwner.dispatch(QuestionChatIntent.SetForeground(foreground))
     }
 
@@ -431,6 +436,7 @@ class QuestionWorkflowViewModel(
                     previousVisible = visible.copy(draftPersistenceError = null),
                     preferFirstPending = true
                 )
+                onAnswerSubmitted(visible.requestId)
             } catch (exception: PostboxProtocolMismatchException) {
                 hardBlockForMismatch(exception.mismatch)
             } catch (_: PostboxStaleRevisionException) {
@@ -605,6 +611,10 @@ class QuestionWorkflowViewModel(
                 )
             }
             is PostboxStateStreamStatus.Connected -> {
+                if (recoverProtocolMismatch && state.protocolMismatch != null) {
+                    state = state.copy(protocolMismatch = null)
+                    questionChatOwner.dispatch(QuestionChatIntent.SetForeground(questionChatForeground))
+                }
                 hasAuthoritativeSnapshot = true
                 applySnapshot(
                     snapshot = status.latestState,
@@ -627,11 +637,13 @@ class QuestionWorkflowViewModel(
 
     private fun hardBlockForMismatch(mismatch: ProtocolMismatch) {
         if (state.protocolMismatch != null) return
-        observationActive = false
-        started = false
-        streamJob?.cancel()
-        streamJob = null
-        stateStream.close()
+        if (!recoverProtocolMismatch) {
+            observationActive = false
+            started = false
+            streamJob?.cancel()
+            streamJob = null
+            stateStream.close()
+        }
         questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
         questionChatOwner.bind(null)
         questionChatShell.bind(null)
@@ -988,7 +1000,12 @@ data class QuestionWorkflowState(
     val dismissError: String? = null,
     val protocolMismatch: ProtocolMismatch? = null,
     val serverStatuses: List<dev.pi.postbox.server.ServerConnectionStatus> = emptyList()
-)
+) {
+    val hasConnectionNotice: Boolean get() = if (serverStatuses.isEmpty()) connectionState != QuestionConnectionState.CONNECTED
+        else serverStatuses.any { it.connection != QuestionConnectionState.CONNECTED }
+    val queueDismissAvailable: Boolean get() = dismissingRequestId == null &&
+        (serverStatuses.isNotEmpty() || connectionState == QuestionConnectionState.CONNECTED)
+}
 
 data class QuestionChatWorkflowUiState(
     val key: QuestionChatBindingKey,
@@ -1082,7 +1099,10 @@ data class QuestionDetailUiState(
     val draftPersistenceError: String? = null,
     val terminalState: QuestionTerminalState? = null,
     val availableActions: List<QuestionAction> = emptyList()
-)
+) {
+    val decisionUnavailableMessage: String? get() = if (!connectionAvailable && terminalState == null)
+        "This server is offline. Submit and Cancel are unavailable; your draft is kept." else null
+}
 
 data class QuestionOptionUiState(
     val value: String,

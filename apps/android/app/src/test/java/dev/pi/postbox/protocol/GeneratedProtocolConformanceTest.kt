@@ -1,7 +1,7 @@
 package dev.pi.postbox.protocol
 
-import dev.pi.postbox.push.PostboxPushDecision
-import dev.pi.postbox.push.decodePostboxPushData
+import dev.pi.postbox.push.isQuestionPushHint
+import dev.pi.postbox.push.pendingQuestionNotificationFromPushData
 import dev.pi.postbox.questionchat.QuestionChatAvailabilityCode
 import dev.pi.postbox.questionchat.QuestionChatState
 import dev.pi.postbox.questionchat.parseActivationResponse
@@ -83,9 +83,10 @@ class GeneratedProtocolConformanceTest {
         }
         fixtures.requiredArray("fcm").forEach { value ->
             val map = value.jsonObject.mapValues { (_, item) -> item.jsonPrimitive.content }
+            gate.requireCompatible(map["protocolVersion"], ProtocolMessageSource.FCM)
             when (value.jsonObject.requiredString("type")) {
-                "ask.created" -> assertTrue(decodePostboxPushData(map) is PostboxPushDecision.Created)
-                "ask.resolved" -> assertTrue(decodePostboxPushData(map) is PostboxPushDecision.Resolved)
+                "ask.created" -> assertTrue(pendingQuestionNotificationFromPushData(map) != null)
+                "ask.resolved" -> assertTrue(isQuestionPushHint(map))
                 else -> error("Generated FCM branch has no Android assertion")
             }
         }

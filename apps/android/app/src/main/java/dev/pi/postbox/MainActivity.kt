@@ -61,12 +61,18 @@ import dev.pi.postbox.ui.theme.PostalColors
 import dev.pi.postbox.ui.theme.PostboxTheme
 import dev.pi.postbox.ui.theme.postalStripes
 import kotlinx.coroutines.launch
-import dev.pi.postbox.server.*
+import dev.pi.postbox.server.ConfiguredServer
+import dev.pi.postbox.server.ServerListOnboardingStore
+import dev.pi.postbox.server.ServerSettingsScreen
+import dev.pi.postbox.server.SharedPreferencesServerListStore
+import dev.pi.postbox.server.UnifiedQuestionInbox
+import dev.pi.postbox.server.VerifiedServerStateStream
 import dev.pi.postbox.push.PrefetchedStateSnapshotCache
 
 class MainActivity : ComponentActivity() {
     private lateinit var notificationPermissionController: AndroidNotificationPermissionController
     private var notificationPermissionState: NotificationPermissionState by mutableStateOf(NotificationPermissionState.Unknown)
+    private var openMismatchKey: String? by mutableStateOf(null)
     private var openQuestionRequestId: String? by mutableStateOf(null)
 
     private val requestNotificationPermission = registerForActivityResult(
@@ -80,8 +86,8 @@ class MainActivity : ComponentActivity() {
         notificationPermissionController = AndroidNotificationPermissionController(applicationContext)
         notificationPermissionState = notificationPermissionController.currentState()
         openQuestionRequestId = intent.postboxNotificationRequestId()
-        ProtocolMismatchEvidenceStore(applicationContext).clear()
-        AndroidPendingQuestionNotifier(applicationContext).cancelProtocolMismatch()
+        openMismatchKey = intent.getStringExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY)
+        PostboxFcmTokenRegistration.retryUnregistrations(applicationContext)
 
         setContent {
             val viewModel = remember {
@@ -95,6 +101,8 @@ class MainActivity : ComponentActivity() {
             }
 
             PostboxApp(
+                mismatchEvidence = openMismatchKey?.let { ProtocolMismatchEvidenceStore(applicationContext).load(it) },
+                onDismissMismatch = { openMismatchKey = null },
                 viewModel = viewModel,
                 lifecycle = lifecycle,
                 notificationPermissionState = notificationPermissionState,
@@ -109,7 +117,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         openQuestionRequestId = intent.postboxNotificationRequestId()
-
+        openMismatchKey = intent.getStringExtra(AndroidPendingQuestionNotifier.EXTRA_MISMATCH_KEY)
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -128,6 +136,8 @@ private fun RequestNotificationPermissionOnce(onRequestNotificationPermissionIfN
 
 @Composable
 private fun PostboxApp(
+    mismatchEvidence: dev.pi.postbox.push.ServerMismatchEvidence?,
+    onDismissMismatch: () -> Unit,
     viewModel: ServerOnboardingViewModel,
     lifecycle: Lifecycle,
     notificationPermissionState: NotificationPermissionState,
@@ -140,6 +150,14 @@ private fun PostboxApp(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
         ) {
+            if (mismatchEvidence != null) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = onDismissMismatch,
+                    title = { Text("${mismatchEvidence.server.displayName}: Postbox update required") },
+                    text = { ProtocolMismatchNotice(mismatchEvidence.mismatch()) },
+                    confirmButton = { Button(onClick = onDismissMismatch) { Text("Back to inbox") } }
+                )
+            }
             val appContext = LocalContext.current.applicationContext
             val serverStore = remember { SharedPreferencesServerListStore(appContext) }
             var servers by remember { mutableStateOf(serverStore.load()) }
@@ -151,6 +169,12 @@ private fun PostboxApp(
                 ConnectedQuestionWorkflow(
                     servers, lifecycle, notificationPermissionState, openQuestionRequestId,
                     onOpenQuestionRequestConsumed,
+                    onServerVerified = { server, health ->
+                        if (health.instanceId != null && servers.any { it.id == server.id && it.instanceId != health.instanceId }) {
+                            servers = servers.map { if (it.id == server.id) it.copy(instanceId = health.instanceId) else it }
+                            serverStore.save(servers)
+                        }
+                    },
                     onServersChanged = { updated ->
                         serverStore.save(updated)
                         val removed = servers.filter { old -> updated.none { it.id == old.id } }
@@ -304,7 +328,8 @@ private fun ConnectedQuestionWorkflow(
     notificationPermissionState: NotificationPermissionState,
     openQuestionRequestId: String?,
     onOpenQuestionRequestConsumed: () -> Unit,
-    onServersChanged: (List<ConfiguredServer>) -> Unit
+    onServersChanged: (List<ConfiguredServer>) -> Unit,
+    onServerVerified: (ConfiguredServer, dev.pi.postbox.onboarding.HealthVerificationResult.Valid) -> Unit
 ) {
     var settingsOpen by remember { mutableStateOf(false) }
     var chatSettingsServer by remember { mutableStateOf<ConfiguredServer?>(null) }
@@ -318,7 +343,11 @@ private fun ConnectedQuestionWorkflow(
     val streams = remember { mutableMapOf<String, VerifiedServerStateStream>() }
     val inbox = remember { UnifiedQuestionInbox(emptyList()) }
     val createWorkflow: (ConfiguredServer) -> QuestionWorkflowViewModel = { server ->
-        val stream = VerifiedServerStateStream(server.baseUrl)
+        val stream = VerifiedServerStateStream(server.baseUrl,
+            onMismatch = { notificationPoster.postProtocolMismatch(server, it) },
+            onVerifiedHealth = { health ->
+                coroutineScope.launch { onServerVerified(server, health) }
+            }, onCompatibleState = { notificationPoster.cancelProtocolMismatch(server.id) })
         streams[server.id] = stream
         QuestionWorkflowViewModel(
             baseUrl = server.baseUrl,
@@ -327,6 +356,9 @@ private fun ConnectedQuestionWorkflow(
             coroutineScope = coroutineScope,
             initialNotificationPermissionState = notificationPermissionState,
             draftStore = questionDraftStore,
+            recoverProtocolMismatch = true,
+            onProtocolMismatch = { notificationPoster.postProtocolMismatch(server, it) },
+            onAnswerSubmitted = { requestId -> inbox.advanceAfterAnswer(server.key(requestId)) },
             pendingQuestionNotificationTracker = PendingQuestionNotificationTracker(),
             onPendingQuestionNotifications = { items -> notificationPoster.postAll(items.map { it.forServer(server) }) },
             onPendingRequestIdsObserved = { ids -> notificationPoster.reconcileServer(server, ids) }

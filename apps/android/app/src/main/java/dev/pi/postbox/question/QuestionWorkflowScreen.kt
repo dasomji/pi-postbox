@@ -276,7 +276,7 @@ fun QuestionWorkflowScreen(
                                     title = "Questions waiting for you",
                                     subtitle = "All pending Postbox decisions, oldest first.",
                                     questions = state.pendingQuestions,
-                                    dismissEnabled = state.dismissingRequestId == null && (state.serverStatuses.isNotEmpty() || state.connectionState == QuestionConnectionState.CONNECTED),
+                                    dismissEnabled = state.queueDismissAvailable,
                                     isSyncing = state.isSyncing,
                                     onSelectQuestion = onSelectQuestion,
                                     onDismissQuestion = onDismissQuestion,
@@ -290,7 +290,7 @@ fun QuestionWorkflowScreen(
                                         title = sessions.firstOrNull()?.projectName ?: "Project",
                                         subtitle = "Pending Postbox decisions for this project, oldest first.",
                                         questions = state.pendingQuestions.filter { it.sessionId in sessionIds },
-                                        dismissEnabled = state.dismissingRequestId == null && (state.serverStatuses.isNotEmpty() || state.connectionState == QuestionConnectionState.CONNECTED),
+                                        dismissEnabled = state.queueDismissAvailable,
                                         isSyncing = state.isSyncing,
                                         onSelectQuestion = onSelectQuestion,
                                         onDismissQuestion = onDismissQuestion,
@@ -315,7 +315,7 @@ fun QuestionWorkflowScreen(
                                         SessionDetailView(
                                             session = session,
                                             questions = state.pendingQuestions.filter { it.sessionId == session.sessionId },
-                                            dismissEnabled = state.dismissingRequestId == null && (state.serverStatuses.isNotEmpty() || state.connectionState == QuestionConnectionState.CONNECTED),
+                                            dismissEnabled = state.queueDismissAvailable,
                                             onSelectQuestion = onSelectQuestion,
                                             onDismissQuestion = onDismissQuestion,
                                             modifier = Modifier.weight(1f)
@@ -497,6 +497,7 @@ private fun ConnectionStatusDot(connectionState: QuestionConnectionState) {
 
 @Composable
 private fun ConnectionNotice(state: QuestionWorkflowState) {
+    if (!state.hasConnectionNotice) return
     if (state.serverStatuses.isNotEmpty()) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             state.serverStatuses.forEach { server ->
@@ -505,9 +506,6 @@ private fun ConnectionNotice(state: QuestionWorkflowState) {
                     style = MaterialTheme.typography.bodySmall,
                     color = connectionStatusColor(server.connection)
                 )
-            }
-            if (state.serverStatuses.any { it.connection != QuestionConnectionState.CONNECTED }) {
-                Text("Offline servers: Submit and Cancel are unavailable. Your draft is kept.", style = MaterialTheme.typography.bodySmall)
             }
         }
         return
@@ -626,7 +624,7 @@ private fun NavigationSidebar(
                     SidebarProjectSection(
                         group = group,
                         navigationSelection = state.navigationSelection,
-                        dismissEnabled = state.dismissingRequestId == null && (state.serverStatuses.isNotEmpty() || state.connectionState == QuestionConnectionState.CONNECTED),
+                        dismissEnabled = state.queueDismissAvailable,
                         onSelectProject = onSelectProject,
                         onSelectSession = onSelectSession,
                         onSelectQuestion = onSelectQuestion,
@@ -1377,6 +1375,10 @@ private fun QuestionDetailCard(
             )
         }
 
+        question.decisionUnavailableMessage?.let { message ->
+            Text(message,
+                style = MaterialTheme.typography.bodySmall, color = PostalColors.warningForeground)
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()

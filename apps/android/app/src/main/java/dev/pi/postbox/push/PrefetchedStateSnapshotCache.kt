@@ -1,14 +1,7 @@
 package dev.pi.postbox.push
 
-import android.util.Log
-import dev.pi.postbox.protocol.OkHttpPostboxProtocolClient
-import dev.pi.postbox.protocol.PostboxProtocolClient
 import dev.pi.postbox.protocol.StateSnapshot
 import dev.pi.postbox.protocol.AskStatus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
 
 /**
  * Process-wide handoff of a state snapshot fetched while handling an FCM push, so the question
@@ -64,26 +57,4 @@ object PrefetchedStateSnapshotCache {
     fun clear() {
         entries.clear()
     }
-}
-
-/**
- * Fetches the current state in the FCM message's execution window and stores it in
- * [PrefetchedStateSnapshotCache]. Best-effort: failures only log, the app falls back to its
- * normal fetch-on-open path.
- */
-object PostboxStatePrefetch {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    fun prefetch(
-        baseUrl: String,
-        clientFactory: (String) -> PostboxProtocolClient = { OkHttpPostboxProtocolClient(it) },
-        store: (String, StateSnapshot) -> Unit = { url, snapshot -> PrefetchedStateSnapshotCache.store(url, snapshot) }
-    ) {
-        scope.launch {
-            runCatching { store(baseUrl, clientFactory(baseUrl).fetchState()) }
-                .onFailure { error -> Log.w(TAG, "Unable to prefetch Postbox state after push.", error) }
-        }
-    }
-
-    private const val TAG = "PostboxStatePrefetch"
 }

@@ -24,6 +24,7 @@ class PostboxHealthVerifierTest {
                   "version": "0.1.0",
                   "buildId": "0.1.0+test",
                   "protocolVersion": "${GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION}",
+                  "instance": {"instanceId":"same-server-instance", "future":true},
                   "uptimeMs": 1234,
                   "timestamp": "2026-06-25T12:00:00.000Z",
                   "futureAndroidClientsShouldIgnoreThis": { "nested": true }
@@ -37,6 +38,7 @@ class PostboxHealthVerifierTest {
             val valid = result as HealthVerificationResult.Valid
             assertEquals(server.baseUrl, valid.baseUrl)
             assertEquals("pi-postbox", valid.service)
+            assertEquals("same-server-instance", valid.instanceId)
             assertEquals("0.1.0", valid.version)
             assertEquals("0.1.0+test", valid.buildId)
             assertEquals(GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION, valid.protocolVersion)

@@ -22,11 +22,15 @@ class PostboxFirebaseMessagingService : FirebaseMessagingService() {
             reconcileMultiServerPush(servers, message.data, onSnapshot = { server, snapshot ->
                 // A server removed during I/O must not resurrect its notifications/cache.
                 if (dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load().none { it.id == server.id }) return@reconcileMultiServerPush
+                notifier.cancelProtocolMismatch(server.id)
                 PrefetchedStateSnapshotCache.store(server.baseUrl, snapshot)
                 notifier.reconcileServer(server, snapshot.requests.filter { it.status == AskStatus.PENDING }.mapTo(linkedSetOf()) { it.requestId })
             }, onCreated = { server, notification ->
                 if (dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load().any { it.id == server.id }) notifier.post(notification.forServer(server))
+            }, onMismatch = { server, mismatch ->
+                if (dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load().any { it.id == server.id }) notifier.postProtocolMismatch(server, mismatch)
             })
+            PostboxFcmTokenRegistration.retryUnregistrations(applicationContext)
         }
     }
 
@@ -37,31 +41,22 @@ class PostboxFirebaseMessagingService : FirebaseMessagingService() {
 
 }
 
-internal fun reconcileResolvedPushLocally(
-    requestId: String,
-    baseUrl: String?,
-    cancel: (String) -> Unit,
-    resolveCachedPendingIds: (String, String) -> Set<String>?,
-    reconcilePendingIds: (Set<String>) -> Unit,
-    reconcileWithoutCachedState: (String) -> Unit
-) {
-    cancel(requestId)
-    val pendingIds = baseUrl?.let { resolveCachedPendingIds(it, requestId) }
-    if (pendingIds == null) reconcileWithoutCachedState(requestId) else reconcilePendingIds(pendingIds)
-}
-
 /** Push is a hint; fresh compatible state is the authority for source and resolution. */
 internal suspend fun reconcileMultiServerPush(
     servers: List<dev.pi.postbox.server.ConfiguredServer>,
     data: Map<String, String>,
-    clientFactory: (String) -> dev.pi.postbox.protocol.PostboxProtocolClient = { dev.pi.postbox.protocol.OkHttpPostboxProtocolClient(it) },
+    clientFactory: (String) -> dev.pi.postbox.protocol.PostboxProtocolClient = ::boundedPushProtocolClient,
     onSnapshot: (dev.pi.postbox.server.ConfiguredServer, dev.pi.postbox.protocol.StateSnapshot) -> Unit,
-    onCreated: (dev.pi.postbox.server.ConfiguredServer, dev.pi.postbox.notification.PendingQuestionNotification) -> Unit
+    onCreated: (dev.pi.postbox.server.ConfiguredServer, dev.pi.postbox.notification.PendingQuestionNotification) -> Unit,
+    onMismatch: (dev.pi.postbox.server.ConfiguredServer, dev.pi.postbox.protocol.ProtocolMismatch) -> Unit = { _, _ -> },
+    serverTimeoutMs: Long = PUSH_SERVER_TIMEOUT_MS,
+    dispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO
 ) = kotlinx.coroutines.supervisorScope {
-    if (data["type"] != TYPE_ASK_CREATED && data["type"] != TYPE_ASK_RESOLVED) return@supervisorScope
+    if (!isQuestionPushHint(data)) return@supervisorScope
     servers.map { server ->
-        async {
-            runCatching {
+        async(dispatcher) {
+            kotlinx.coroutines.withTimeoutOrNull(serverTimeoutMs) {
+              try {
                 val client = clientFactory(server.baseUrl)
                 client.fetchHealth()
                 val snapshot = client.fetchState()
@@ -69,6 +64,13 @@ internal suspend fun reconcileMultiServerPush(
                 if (data["type"] == TYPE_ASK_CREATED && snapshot.requests.any { it.requestId == data["requestId"] && it.status == AskStatus.PENDING }) {
                     pendingQuestionNotificationFromPushData(data)?.let { onCreated(server, it) }
                 }
+              } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+              } catch (error: dev.pi.postbox.protocol.PostboxProtocolMismatchException) {
+                onMismatch(server, error.mismatch)
+              } catch (_: Exception) {
+                // Offline peers retain their last known notifications; other servers publish immediately.
+              }
             }
         }
     }.forEach { it.await() }

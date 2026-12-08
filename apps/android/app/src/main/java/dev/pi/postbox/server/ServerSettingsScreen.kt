@@ -70,11 +70,17 @@ fun ServerSettingsScreen(
             } else {
                 checking = true
                 scope.launch {
-                    val result = withContext(Dispatchers.IO) { OkHttpPostboxHealthVerifier().verify(normalized.baseUrl) }
+                    val (result, duplicate) = withContext(Dispatchers.IO) {
+                        val verifier = OkHttpPostboxHealthVerifier()
+                        val verified = verifier.verify(normalized.baseUrl)
+                        verified to (verified as? HealthVerificationResult.Valid)?.let { findDuplicateServer(it, servers, verifier) }
+                    }
                     checking = false
                     mismatch = (result as? HealthVerificationResult.IncompatibleProtocol)?.mismatch
-                    if (result is HealthVerificationResult.Valid) {
-                        onSave(servers + ConfiguredServer(normalized.baseUrl, label.trim()))
+                    if (duplicate != null) {
+                        message = "This is the same Postbox server as ${duplicate.displayName}. It is already configured."
+                    } else if (result is HealthVerificationResult.Valid) {
+                        onSave(servers + ConfiguredServer(normalized.baseUrl, label.trim(), result.instanceId))
                         url = ""; label = ""; message = "Server added."
                     } else message = "Could not verify this Postbox server. Check the URL and connection."
                 }
@@ -82,5 +88,17 @@ fun ServerSettingsScreen(
         }) { Text(if (checking) "Checking…" else "Verify and add server") }
         message?.let { Text(it) }
         mismatch?.let { ProtocolMismatchNotice(it) }
+    }
+}
+
+internal fun findDuplicateServer(
+    candidate: HealthVerificationResult.Valid,
+    servers: List<ConfiguredServer>,
+    verifier: PostboxHealthVerifier
+): ConfiguredServer? {
+    val instanceId = candidate.instanceId ?: return null
+    return servers.firstOrNull { server ->
+        server.instanceId == instanceId ||
+            (verifier.verify(server.baseUrl) as? HealthVerificationResult.Valid)?.instanceId == instanceId
     }
 }

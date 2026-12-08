@@ -97,13 +97,42 @@ class UnifiedQuestionInboxTest {
                 assertEquals("same-id", key.requestId)
                 assertTrue(key.serverId in setOf(a.id, b.id))
             }
-            val union = mergeServerPendingIds(setOf(a.key("same-id"), b.key("same-id")), a, emptySet())
-            assertEquals(setOf(b.key("same-id")), union)
+            val ledger = PendingNotificationLedger(dev.pi.postbox.testing.MemoryPreferences().preferences)
+            ledger.replace(a.id, setOf("same-id")); ledger.replace(b.id, setOf("same-id"))
+            assertEquals(setOf(opaqueNotificationKey(b.key("same-id"))), ledger.replace(a.id, emptySet()))
             first.enqueue(response("").setResponseCode(204))
             OkHttpFcmTokenRegistrar().unregister(a.baseUrl, "token")
             first.takeRequest(); first.takeRequest()
             assertEquals("DELETE", first.takeRequest(1, TimeUnit.SECONDS)!!.method)
         } finally { first.shutdown(); second.shutdown() }
+    }
+
+    @Test fun answeringAdvancesAcrossServersUsingInstantsRatherThanTimestampText() = runTest {
+        val a = ConfiguredServer("https://mac.example/"); val b = ConfiguredServer("https://host.example/")
+        val streams = listOf(TestStream(), TestStream())
+        lateinit var inbox: UnifiedQuestionInbox
+        val models = listOf(a, b).mapIndexed { index, server ->
+            var snapshot = questionWorkflowState(if (index == 0) listOf(
+                singlePendingQuestion("current").copy(createdAt = "2026-01-01T08:00:00Z"),
+                singlePendingQuestion("later").copy(createdAt = "2026-01-01T08:30:00-01:00")
+            ) else listOf(singlePendingQuestion("next").copy(createdAt = "2026-01-01T10:00:00+01:00")))
+            QuestionWorkflowViewModel(server.baseUrl, object : PostboxProtocolClient {
+                override suspend fun fetchHealth(): HealthResponse = error("unused")
+                override suspend fun fetchState() = snapshot
+                override suspend fun answerRequest(requestId: String, payload: AskAnswerPayload) {
+                    snapshot = snapshot.copy(requests = snapshot.requests.filterNot { it.requestId == requestId })
+                }
+                override suspend fun cancelRequest(requestId: String, payload: AskCancelPayload) {}
+            }, streams[index], backgroundScope, onAnswerSubmitted = { requestId -> inbox.advanceAfterAnswer(server.key(requestId)) }).also {
+                it.start(false); streams[index].emit(PostboxStateStreamStatus.Connected(snapshot))
+            }
+        }
+        inbox = UnifiedQuestionInbox(listOf(a to models[0], b to models[1]))
+        assertEquals(listOf(a.key("current"), b.key("next"), a.key("later")), inbox.state.pendingQuestions.map { it.requestId })
+        inbox.selectQuestion(a.key("current")); models[0].toggleOption("tailnet"); models[0].submitAnswer()
+        assertEquals(b.id, inbox.selectedServer!!.id)
+        assertEquals(b.key("next"), inbox.state.visibleQuestion!!.requestId)
+        inbox.dispose()
     }
 
     @Test fun independentHealthStreamsAllowDifferentBuildsAndIsolateIncompatibleServer() = runBlocking {

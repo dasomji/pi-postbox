@@ -74,11 +74,11 @@ class OkHttpFcmTokenRegistrar(
 /** Register independently: an unavailable/incompatible endpoint cannot prevent the others. */
 suspend fun registerTokenWithServers(
     servers: List<dev.pi.postbox.server.ConfiguredServer>, token: String,
-    registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar()
+    registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(client = boundedPushHttpClient())
 ) = kotlinx.coroutines.supervisorScope {
     servers.map { server ->
         async { runCatching {
-            dev.pi.postbox.protocol.OkHttpPostboxProtocolClient(server.baseUrl).fetchHealth()
+            boundedPushProtocolClient(server.baseUrl).fetchHealth()
             registrar.register(server.baseUrl, token)
         } }
     }.forEach { it.await() }
