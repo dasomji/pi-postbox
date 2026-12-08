@@ -342,9 +342,14 @@ private fun ConnectedQuestionWorkflow(
     }
     val streams = remember { mutableMapOf<String, VerifiedServerStateStream>() }
     val inbox = remember { UnifiedQuestionInbox(emptyList()) }
+    val reportMismatch: (ConfiguredServer, dev.pi.postbox.protocol.ProtocolMismatch) -> Unit = { server, mismatch ->
+        if (SharedPreferencesServerListStore(appContext).load().any { it.id == server.id }) {
+            notificationPoster.postProtocolMismatch(server, mismatch)
+        }
+    }
     val createWorkflow: (ConfiguredServer) -> QuestionWorkflowViewModel = { server ->
         val stream = VerifiedServerStateStream(server.baseUrl,
-            onMismatch = { notificationPoster.postProtocolMismatch(server, it) },
+            onMismatch = { reportMismatch(server, it) },
             onVerifiedHealth = { health ->
                 coroutineScope.launch { onServerVerified(server, health) }
             }, onCompatibleState = { notificationPoster.cancelProtocolMismatch(server.id) })
@@ -357,7 +362,7 @@ private fun ConnectedQuestionWorkflow(
             initialNotificationPermissionState = notificationPermissionState,
             draftStore = questionDraftStore,
             recoverProtocolMismatch = true,
-            onProtocolMismatch = { notificationPoster.postProtocolMismatch(server, it) },
+            onProtocolMismatch = { reportMismatch(server, it) },
             onAnswerSubmitted = { requestId -> inbox.advanceAfterAnswer(server.key(requestId)) },
             pendingQuestionNotificationTracker = PendingQuestionNotificationTracker(),
             onPendingQuestionNotifications = { items -> notificationPoster.postAll(items.map { it.forServer(server) }) },

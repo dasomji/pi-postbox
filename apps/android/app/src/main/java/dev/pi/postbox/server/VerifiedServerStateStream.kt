@@ -59,7 +59,9 @@ class VerifiedServerStateStream(
             val backoff = ServerRetryBackoff(retryJitter)
             updates.emit(PostboxStateStreamStatus.Connecting)
             while (isActive) {
-                when (val result = verifier.verify(baseUrl)) {
+                val result = verifier.verify(baseUrl)
+                if (!isActive) break
+                when (result) {
                     is HealthVerificationResult.Valid -> {
                         health = result
                         runCatching { onVerifiedHealth(result) }

@@ -51,6 +51,25 @@ class ServerRecoveryTest {
         assertTrue(model.state.visibleQuestion!!.canSubmit)
         model.dispose()
     }
+    @Test fun `closing during a health check cannot publish late mismatch evidence`() = runTest {
+        val mismatch = (ProtocolCompatibilityGate().decide("9.9.9", ProtocolMessageSource.HEALTH) as ProtocolCompatibilityDecision.Incompatible).mismatch
+        var reports = 0
+        lateinit var stream: VerifiedServerStateStream
+        stream = VerifiedServerStateStream("https://removed.example/", delegate = object : PostboxStateStream {
+            override val states = MutableSharedFlow<PostboxStateStreamStatus>(replay = 1)
+            override fun start() {}
+            override fun close() {}
+        }, verifier = object : PostboxHealthVerifier {
+            override fun verify(baseUrl: String): HealthVerificationResult {
+                stream.close()
+                return HealthVerificationResult.IncompatibleProtocol(mismatch)
+            }
+        }, dispatcher = StandardTestDispatcher(testScheduler), onMismatch = { reports++ })
+        stream.start(); runCurrent()
+        assertEquals(0, reports)
+        assertTrue(stream.states.replayCache.last() is PostboxStateStreamStatus.Disconnected)
+    }
+
     @Test fun `corrupt lists unavailable preferences and failed commits never crash and keep safe legacy fallback`() {
         val storage = MemoryPreferences()
         storage.values["verified_server_url"] = "https://mac.example/"
