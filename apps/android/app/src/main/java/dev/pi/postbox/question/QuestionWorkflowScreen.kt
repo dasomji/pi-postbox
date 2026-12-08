@@ -276,7 +276,7 @@ fun QuestionWorkflowScreen(
                                     title = "Questions waiting for you",
                                     subtitle = "All pending Postbox decisions, oldest first.",
                                     questions = state.pendingQuestions,
-                                    dismissEnabled = state.dismissingRequestId == null,
+                                    dismissEnabled = state.dismissingRequestId == null && state.connectionState == QuestionConnectionState.CONNECTED,
                                     isSyncing = state.isSyncing,
                                     onSelectQuestion = onSelectQuestion,
                                     onDismissQuestion = onDismissQuestion,
@@ -290,7 +290,7 @@ fun QuestionWorkflowScreen(
                                         title = sessions.firstOrNull()?.projectName ?: "Project",
                                         subtitle = "Pending Postbox decisions for this project, oldest first.",
                                         questions = state.pendingQuestions.filter { it.sessionId in sessionIds },
-                                        dismissEnabled = state.dismissingRequestId == null,
+                                        dismissEnabled = state.dismissingRequestId == null && state.connectionState == QuestionConnectionState.CONNECTED,
                                         isSyncing = state.isSyncing,
                                         onSelectQuestion = onSelectQuestion,
                                         onDismissQuestion = onDismissQuestion,
@@ -315,7 +315,7 @@ fun QuestionWorkflowScreen(
                                         SessionDetailView(
                                             session = session,
                                             questions = state.pendingQuestions.filter { it.sessionId == session.sessionId },
-                                            dismissEnabled = state.dismissingRequestId == null,
+                                            dismissEnabled = state.dismissingRequestId == null && state.connectionState == QuestionConnectionState.CONNECTED,
                                             onSelectQuestion = onSelectQuestion,
                                             onDismissQuestion = onDismissQuestion,
                                             modifier = Modifier.weight(1f)
@@ -506,7 +506,7 @@ private fun ConnectionNotice(state: QuestionWorkflowState) {
         QuestionConnectionState.CONNECTED -> ""
     }
     Text(
-        text = state.connectionMessage?.let { "$connectionText: $it" } ?: connectionText,
+        text = "$connectionText. Submit and Cancel are unavailable until the server reconnects. Your draft is kept.",
         style = MaterialTheme.typography.bodySmall,
         color = if (state.connectionState == QuestionConnectionState.ERROR) {
             PostalColors.dangerForeground
@@ -611,7 +611,7 @@ private fun NavigationSidebar(
                     SidebarProjectSection(
                         group = group,
                         navigationSelection = state.navigationSelection,
-                        dismissEnabled = state.dismissingRequestId == null,
+                        dismissEnabled = state.dismissingRequestId == null && state.connectionState == QuestionConnectionState.CONNECTED,
                         onSelectProject = onSelectProject,
                         onSelectSession = onSelectSession,
                         onSelectQuestion = onSelectQuestion,
@@ -1374,7 +1374,7 @@ private fun QuestionDetailCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 PostalSubmitButton(
-                    enabled = actionsEnabled && question.canSubmit,
+                    enabled = actionsEnabled && question.connectionAvailable && question.canSubmit,
                     onClick = { onSubmitAnswer(question.note.nullIfBlank()) },
                     modifier = Modifier
                         .weight(1f)
@@ -1392,7 +1392,7 @@ private fun QuestionDetailCard(
             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 SubtleTextButton(
                     text = "Cancel",
-                    enabled = actionsEnabled && question.availableActions.contains(QuestionAction.CANCEL),
+                    enabled = actionsEnabled && question.connectionAvailable && question.availableActions.contains(QuestionAction.CANCEL),
                     onClick = { onCancelQuestion(question.note.nullIfBlank()) }
                 )
             }

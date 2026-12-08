@@ -63,13 +63,20 @@ class QuestionWorkflowViewModel(
         onProtocolMismatch = onProtocolMismatch
     )
 ) {
-    var state: QuestionWorkflowState by mutableStateOf(
+    private var workflowState: QuestionWorkflowState by mutableStateOf(
         QuestionWorkflowState(
             baseUrl = baseUrl,
             notificationStatusMessage = initialNotificationPermissionState.toAvailability().statusMessage
         )
     )
-        private set
+
+    var state: QuestionWorkflowState
+        get() = workflowState
+        private set(value) {
+            workflowState = value.copy(visibleQuestion = value.visibleQuestion?.copy(
+                connectionAvailable = value.connectionState == QuestionConnectionState.CONNECTED
+            )?.withSubmitState())
+        }
 
     private var latestSnapshot: StateSnapshot? = null
     private var streamJob: Job? = null
@@ -395,6 +402,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun submitAnswer(note: String? = null) {
+        if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         val visible = state.visibleQuestion ?: return
         if (visible.isSubmitting || !visible.canSubmit) return
@@ -451,6 +459,7 @@ class QuestionWorkflowViewModel(
      * requiring it to be the visible question first.
      */
     fun dismissQuestion(requestId: String) {
+        if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         if (state.dismissingRequestId != null) return
         state = state.copy(dismissingRequestId = requestId, dismissError = null)
@@ -481,6 +490,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun cancelQuestion(note: String? = null) {
+        if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         val visible = state.visibleQuestion ?: return
         if (visible.isSubmitting || !visible.availableActions.contains(QuestionAction.CANCEL)) return
@@ -523,6 +533,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun close() {
+        state = state.copy(connectionState = QuestionConnectionState.DISCONNECTED)
         observationActive = false
         questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
         streamJob?.cancel()
@@ -596,34 +607,10 @@ class QuestionWorkflowViewModel(
                 )
             }
             is PostboxStateStreamStatus.Reconnecting -> {
-                status.latestState?.let { snapshot ->
-                    applySnapshot(
-                        snapshot = snapshot,
-                        previousVisible = state.visibleQuestion,
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                } ?: run {
-                    state = state.copy(
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                }
+                state = state.copy(connectionState = QuestionConnectionState.DISCONNECTED, connectionMessage = status.reason)
             }
             is PostboxStateStreamStatus.Disconnected -> {
-                status.latestState?.let { snapshot ->
-                    applySnapshot(
-                        snapshot = snapshot,
-                        previousVisible = state.visibleQuestion,
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                } ?: run {
-                    state = state.copy(
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                }
+                state = state.copy(connectionState = QuestionConnectionState.DISCONNECTED, connectionMessage = status.reason)
             }
             is PostboxStateStreamStatus.IncompatibleProtocol -> {
                 hardBlockForMismatch(status.mismatch)
@@ -1077,6 +1064,7 @@ data class QuestionDetailUiState(
     val forkReference: dev.pi.postbox.protocol.ForkReference?,
     val selectedValues: List<String> = emptyList(),
     val note: String = "",
+    val connectionAvailable: Boolean = true,
     val canSubmit: Boolean = false,
     val isSubmitting: Boolean = false,
     val submissionError: String? = null,
@@ -1197,7 +1185,7 @@ private fun QuestionAnswerDraft.sanitizeBounds(): QuestionAnswerDraft = copy(
 )
 
 private fun QuestionDetailUiState.withSubmitState(): QuestionDetailUiState {
-    val canSubmit = terminalState == null &&
+    val canSubmit = connectionAvailable && terminalState == null &&
         availableActions.contains(QuestionAction.SUBMIT) &&
         !isSubmitting &&
         selectedValues.isNotEmpty() &&
