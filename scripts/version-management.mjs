@@ -152,6 +152,24 @@ function versionFields(project) {
   return fields;
 }
 
+// Only explicitly labelled current app identities belong to the release. Bare
+// numbers, Android/protocol versions and historical release notes are independent.
+const documentedAppVersion =
+  /((?:npm package is version|^- Package|Pi Postbox(?: app)? version)\s+\*{0,2}\x60?)(\d+\.\d+\.\d+)(?![\d.])/gim;
+
+function readVersionDocs(root) {
+  return globSync(["**/README.md", "docs/**/*.md"], {
+    cwd: root,
+    exclude: [
+      "**/node_modules/**",
+      "**/build/**",
+      "**/dist/**",
+      "docs/adr/**",
+      "docs/work/**",
+    ],
+  }).map((file) => ({ file, text: readFileSync(resolve(root, file), "utf8") }));
+}
+
 export function checkVersions(root) {
   const project = readProject(root);
   validateVersion(project.version);
@@ -173,24 +191,31 @@ export function checkVersions(root) {
   ))
     if (health?.[key] !== expected)
       mismatches.push(`${fixture.file} health.${key}: expected ${expected}`);
+  for (const { file, text } of readVersionDocs(root)) {
+    for (const match of text.matchAll(documentedAppVersion)) {
+      if (match[2] !== project.version) {
+        const line = text.slice(0, match.index).split("\n").length;
+        mismatches.push(
+          `${file}:${line}: ${match[2]} (expected ${project.version})`,
+        );
+      }
+    }
+  }
   if (mismatches.length)
     throw Error(`Version mismatch:\n- ${mismatches.join("\n- ")}`);
   return project.version;
 }
 
 export function checkTestVersionPins(root) {
-  const files = globSync(
-    ["packages/*/test/**/*", "apps/**/*", "scripts/test/**/*"],
-    {
-      cwd: root,
-      exclude: [
-        "**/node_modules/**",
-        "**/build/**",
-        "**/dist/**",
-        "**/.gradle/**",
-      ],
-    },
-  ).filter(
+  const files = globSync(["packages/**/*", "apps/**/*", "scripts/test/**/*"], {
+    cwd: root,
+    exclude: [
+      "**/node_modules/**",
+      "**/build/**",
+      "**/dist/**",
+      "**/.gradle/**",
+    ],
+  }).filter(
     (file) =>
       /\.(?:[cm]?js|tsx?|svelte|kt|java)$/.test(file) &&
       (/(?:^|\/)(?:test|tests|androidTest)\//.test(file) ||
@@ -217,6 +242,7 @@ export function setVersion(
   { force = false, dryRun = false } = {},
 ) {
   const next = validateVersion(version);
+  checkVersions(root);
   const project = readProject(root);
   const current = validateVersion(project.version);
   const direction =
@@ -243,29 +269,11 @@ export function setVersion(
       ),
     );
   }
-  // Replace only explicitly labelled app identities, never bare matching numbers:
-  // Android, protocol, dependencies and historical release notes are independent.
-  const docs = globSync(["**/README.md", "docs/**/*.md"], {
-    cwd: root,
-    exclude: [
-      "**/node_modules/**",
-      "**/build/**",
-      "**/dist/**",
-      "docs/adr/**",
-      "docs/work/**",
-    ],
-  });
-  const escaped = project.version.replaceAll(".", "\\.");
-  const appIdentity = new RegExp(
-    `((?:npm package is version|^- Package|Pi Postbox(?: app)? version)\\s+\\*{0,2}\\x60?)${escaped}(?![\\d.])`,
-    "gim",
-  );
-  for (const file of docs) {
-    const before = readFileSync(resolve(root, file), "utf8");
+  for (const { file, text } of readVersionDocs(root)) {
     plan(
       file,
-      before,
-      before.replace(appIdentity, (_, label) => `${label}${version}`),
+      text,
+      text.replace(documentedAppVersion, (_, label) => `${label}${version}`),
     );
   }
   const fixtureFile = "packages/protocol/fixtures/android/contract.json";

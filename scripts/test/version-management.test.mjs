@@ -90,6 +90,20 @@ test("npm version:set dry run lists every planned file and writes no bytes", (t)
   assert.deepEqual(files.map(f.read), before);
 });
 
+test("npm version:set honors dry-run and force flags without the script separator", (t) => {
+  const f = fixture(t);
+  const before = files.map(f.read);
+  for (const args of [
+    [nextVersion, "--dry-run"],
+    ["0.0.0", "--dry-run", "--force"],
+  ]) {
+    const result = f.npm("version:set", ...args);
+    assertSuccess(result);
+    assert.match(result.stdout, /Dry run/);
+    assert.deepEqual(files.map(f.read), before);
+  }
+});
+
 test("npm lint adds version validation and preserves the existing lint failure", (t) => {
   const f = fixture(t);
   assertSuccess(f.npm("version:check"));
@@ -359,6 +373,34 @@ test("version:check refuses each manifest, lock, pin and fixture mismatch", (t) 
   }
 });
 
+test("documented version drift blocks version:check and version:set without writing", (t) => {
+  const f = fixture(t);
+  for (const [file, label] of [
+    ["README.md", "npm package is version"],
+    ["docs/protocol.md", "- Package"],
+  ]) {
+    const original = f.read(file);
+    f.put(
+      file,
+      original.replace(`${label} ${currentVersion}`, `${label} 0.0.0`),
+    );
+    const before = files.map(f.read);
+    for (const [script, args] of [
+      ["version-check", []],
+      ["version-set", [nextVersion]],
+      ["version-set", [nextVersion, "--dry-run", "--force"]],
+    ]) {
+      const result = f.run(script, ...args);
+      assert.notEqual(result.status, 0, script);
+      assert.match(result.stderr, /Version mismatch/);
+      assert.ok(result.stderr.includes(file), result.stderr);
+      assert.deepEqual(files.map(f.read), before);
+    }
+    f.put(file, original);
+  }
+  assertSuccess(f.run("version-check"));
+});
+
 test("literal build-ID guard covers raw strings and escaped regexes in each test tree", (t) => {
   const f = fixture(t);
   // Assemble forbidden examples so this test itself contains no literal pin.
@@ -370,6 +412,7 @@ test("literal build-ID guard covers raw strings and escaped regexes in each test
   ];
   for (const file of [
     "packages/server/test/pin.test.ts",
+    "packages/protocol/src/pin.test.ts",
     "apps/web/src/pin.test.ts",
     "scripts/test/pin.test.mjs",
     "apps/android/app/src/test/PinTest.kt",
@@ -396,6 +439,6 @@ test("missing version fields fail before any file is written", (t) => {
   const before = files.map(f.read);
   const result = f.run("version-set", nextVersion);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Missing JSON version fields/);
+  assert.match(result.stderr, /Version mismatch/);
   assert.deepEqual(files.map(f.read), before);
 });

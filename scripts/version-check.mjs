@@ -7,7 +7,7 @@ try {
   const version = checkVersions(root);
   checkTestVersionPins(root);
   console.log(
-    `Version ${version}: manifests, internal pins, lockfile and Android fixture agree; tests have no literal versioned build IDs.`,
+    `Version ${version}: manifests, internal pins, lockfile, current app-version docs and Android fixture agree; tests have no literal versioned build IDs.`,
   );
 } catch (error) {
   console.error(error.message);
