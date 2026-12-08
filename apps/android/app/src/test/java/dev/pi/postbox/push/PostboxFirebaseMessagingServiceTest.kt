@@ -53,13 +53,18 @@ class PostboxFirebaseMessagingServiceTest {
             ready(fast)
             val a = ConfiguredServer(slow.url("/").toString()); val b = ConfiguredServer(fast.url("/").toString())
             val created = java.util.Collections.synchronizedList(mutableListOf<String>())
-            val began = System.nanoTime()
+            val cancelled = CompletableDeferred<Boolean>()
             reconcileMultiServerPush(listOf(a, b), mapOf("type" to TYPE_ASK_CREATED, "requestId" to "same"),
                 clientFactory = { url -> OkHttpPostboxProtocolClient(url, boundedPushHttpClient().newBuilder()
-                    .readTimeout(30, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()) },
-                serverTimeoutMs = 300, onSnapshot = { _, _ -> }, onCreated = { source, _ -> created += source.id })
+                    .readTimeout(30, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS)
+                    .eventListener(object : okhttp3.EventListener() {
+                        override fun callFailed(call: okhttp3.Call, ioe: java.io.IOException) {
+                            if (url == a.id) cancelled.complete(call.isCanceled())
+                        }
+                    }).build()) },
+                serverTimeoutMs = 1_000, onSnapshot = { _, _ -> }, onCreated = { source, _ -> created += source.id })
             assertEquals(listOf(b.id), created)
-            assertTrue("Cancellation must stop body I/O rather than wait 30 seconds", (System.nanoTime() - began) / 1_000_000 < 1_500)
+            assertTrue("The underlying socket call must be cancelled", withTimeout(5_000) { cancelled.await() })
             assertEquals("/healthz", slow.takeRequest(1, TimeUnit.SECONDS)!!.path)
         } finally { slow.shutdown(); fast.shutdown() }
     }
@@ -120,5 +125,29 @@ class PostboxFirebaseMessagingServiceTest {
                     }, onCreated = { _, _ -> error("Resolved hint cannot post a new notification") })
             }
         } finally { server.shutdown() }
+    }
+    @Test fun `late snapshots cannot restore cache after server removal wins the lock`() = runBlocking {
+        val server = ConfiguredServer("https://mac.example/")
+        val snapshot = questionWorkflowState()
+        val configured = mutableSetOf(server.id)
+        PrefetchedStateSnapshotCache.clear()
+        assertTrue(acceptConfiguredPushSnapshot(server, snapshot, { configured }))
+        val attempted = java.util.concurrent.CountDownLatch(1)
+        var accepted = true
+        val late: Thread
+        synchronized(dev.pi.postbox.server.ServerConfigurationLock.lock) {
+            late = Thread {
+                attempted.countDown()
+                accepted = acceptConfiguredPushSnapshot(server, snapshot, { configured }) { error("Removed source cannot reconcile notifications") }
+            }.also { it.start() }
+            assertTrue(attempted.await(5, TimeUnit.SECONDS))
+            configured.clear()
+            PrefetchedStateSnapshotCache.remove(server.id)
+        }
+        late.join(5_000)
+        assertFalse(late.isAlive)
+        assertFalse(accepted)
+        assertNull(PrefetchedStateSnapshotCache.freshSnapshotFor(server.id))
+        PrefetchedStateSnapshotCache.clear()
     }
 }

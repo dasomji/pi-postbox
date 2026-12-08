@@ -89,4 +89,25 @@ class FcmUnregistrationQueueTest {
         finishDelete.complete(Unit); deletion.join(); registration.join()
         assertEquals(listOf("delete", "register"), events)
     }
+    @Test fun `endpoint lock wait does not consume deletion timeout or retry attempt`() = runTest {
+        val queue = FcmUnregistrationQueue(MemoryPreferences().preferences)
+        val url = "https://waiting.example/"
+        queue.enqueue(url, "token", now = 1_000)
+        val locked = CompletableDeferred<Unit>(); val release = CompletableDeferred<Unit>()
+        val registration = launch { FcmEndpointOperations.run(url) { locked.complete(Unit); release.await() } }
+        locked.await()
+        var deleted = false
+        val retry = launch {
+            queue.retry("token", now = 1_000, timeoutMs = 100, verifyHealth = { delay(50) }) { _, _ -> deleted = true }
+        }
+        testScheduler.runCurrent()
+        testScheduler.advanceTimeBy(10_000); testScheduler.runCurrent()
+        assertFalse(deleted)
+        assertFalse(retry.isCompleted)
+        assertEquals(0, queue.entries().single().attempts)
+        release.complete(Unit); registration.join()
+        testScheduler.advanceUntilIdle(); retry.join()
+        assertTrue(deleted)
+        assertTrue(queue.entries().isEmpty())
+    }
 }

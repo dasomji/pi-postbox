@@ -41,6 +41,9 @@ class AndroidPendingQuestionNotifier(
     private val permissionController: AndroidNotificationPermissionController = AndroidNotificationPermissionController(context)
 ) {
     private val notificationManager: NotificationManager = context.getSystemService(NotificationManager::class.java)
+    private val postingPolicy = NotificationPostingPolicy {
+        dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().mapTo(hashSetOf()) { it.id }
+    }
 
     /** Preserve other servers' pending IDs, including an offline server's last known queue. */
     fun reconcileServer(server: dev.pi.postbox.server.ConfiguredServer, pendingRequestIds: Set<String>) {
@@ -53,9 +56,10 @@ class AndroidPendingQuestionNotifier(
     fun pruneConfiguredServers() = synchronized(PendingNotificationLedger.lock) {
         reconcilePendingRequests(PendingNotificationLedger.forContext(context).replace(null, emptySet()))
         val configured = dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().mapTo(hashSetOf()) { opaqueNotificationKey(it.id) }
-        notificationManager.activeNotifications.filter { notification ->
-            notification.tag?.startsWith("mismatch:") == true && notification.tag.removePrefix("mismatch:") !in configured
-        }.forEach { notificationManager.cancel(it.tag, it.id) }
+        val active = notificationManager.activeNotifications
+        postingPolicy.pruneMismatchTags(active.mapNotNull { it.tag }.toSet()) { orphan ->
+            active.filter { it.tag == orphan }.forEach { notificationManager.cancel(it.tag, it.id) }
+        }
         dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context).prune(configured)
     }
 
@@ -71,31 +75,27 @@ class AndroidPendingQuestionNotifier(
 
     @SuppressLint("MissingPermission")
     fun post(notification: PendingQuestionNotification) {
-        synchronized(PendingNotificationLedger.lock) {
-        val source = dev.pi.postbox.server.ServerQuestionKey.decode(notification.requestId)?.serverId
-        if (source != null && dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().none { it.id == source }) return
-        if (!permissionController.currentState().toAvailability().canPostNotifications) return
-
-        ensureChannel()
-
-        try {
-            notificationManager.notify(
-                opaqueNotificationKey(notification.requestId),
-                notification.notificationId(),
-                Notification.Builder(context, CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_postbox_notification)
-                    .setContentTitle(notification.title)
-                    .setContentText(PRIVATE_NOTIFICATION_TEXT)
-                    .setStyle(Notification.BigTextStyle().bigText(PRIVATE_NOTIFICATION_TEXT))
-                    .setContentIntent(notification.toPendingIntent())
-                    .setGroup(PENDING_QUESTIONS_GROUP_KEY)
-                    .setAutoCancel(true)
-                    .setShowWhen(true)
-                    .build()
-            )
-        } catch (_: SecurityException) {
-            // Permission can be revoked between the preflight check and notify(); keep the question workflow usable.
-        }
+        postingPolicy.post(notification) publish@{
+            if (!permissionController.currentState().toAvailability().canPostNotifications) return@publish
+            ensureChannel()
+            try {
+                notificationManager.notify(
+                    opaqueNotificationKey(notification.requestId),
+                    notification.notificationId(),
+                    Notification.Builder(context, CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_postbox_notification)
+                        .setContentTitle(notification.title)
+                        .setContentText(PRIVATE_NOTIFICATION_TEXT)
+                        .setStyle(Notification.BigTextStyle().bigText(PRIVATE_NOTIFICATION_TEXT))
+                        .setContentIntent(notification.toPendingIntent())
+                        .setGroup(PENDING_QUESTIONS_GROUP_KEY)
+                        .setAutoCancel(true)
+                        .setShowWhen(true)
+                        .build()
+                )
+            } catch (_: SecurityException) {
+                // Permission can change after the preflight check.
+            }
         }
     }
 
@@ -106,12 +106,11 @@ class AndroidPendingQuestionNotifier(
 
     @SuppressLint("MissingPermission")
     fun postProtocolMismatch(server: dev.pi.postbox.server.ConfiguredServer, mismatch: ProtocolMismatch) {
-        synchronized(PendingNotificationLedger.lock) {
-        if (dev.pi.postbox.server.SharedPreferencesServerListStore(context).load().none { it.id == server.id }) return
+        postingPolicy.postProtocolMismatch(server) publish@{
         synchronized(MISMATCH_NOTIFICATION_LOCK) {
             val evidence = dev.pi.postbox.push.ProtocolMismatchEvidenceStore(context)
             evidence.save(server, mismatch)
-            if (!permissionController.currentState().toAvailability().canPostNotifications || !evidence.shouldNotify(server.id)) return
+            if (!permissionController.currentState().toAvailability().canPostNotifications || !evidence.shouldNotify(server.id)) return@publish
             ensureChannel()
             val intent = Intent(context, MainActivity::class.java).apply {
                 action = ACTION_OPEN_PROTOCOL_MISMATCH

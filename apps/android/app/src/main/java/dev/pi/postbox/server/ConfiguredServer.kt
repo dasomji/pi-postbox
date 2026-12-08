@@ -48,7 +48,10 @@ class SharedPreferencesServerListStore(private val preferences: SharedPreference
                 .onFailure {
                     logStorageFailure()
                     // Preserve corrupt bytes before any migration/write so recovery remains possible.
-                    migrationCanPersist = runCatching { preferences.edit().putString("verified_servers_corrupt_backup", stored).commit() }.getOrDefault(false)
+                    migrationCanPersist = runCatching {
+                        preferences.getString("verified_servers_corrupt_backup", null) == stored ||
+                            preferences.edit().putString("verified_servers_corrupt_backup", stored).commit()
+                    }.getOrDefault(false)
                 }
         }
         val legacy = runCatching { preferences.getString("verified_server_url", null) }.onFailure { logStorageFailure() }.getOrNull()

@@ -652,18 +652,20 @@ class QuestionWorkflowViewModel(
     }
 
     private fun hardBlockForMismatch(mismatch: ProtocolMismatch) {
-        if (state.protocolMismatch != null) return
-        if (!recoverProtocolMismatch) {
+        val alreadyBlocked = state.protocolMismatch != null
+        if (!alreadyBlocked && !recoverProtocolMismatch) {
             observationActive = false
             started = false
             streamJob?.cancel()
             streamJob = null
             stateStream.close()
         }
-        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
-        questionChatOwner.bind(null)
-        questionChatShell.bind(null)
-        questionChatActivationRequested = false
+        if (!alreadyBlocked) {
+            questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
+            questionChatOwner.bind(null)
+            questionChatShell.bind(null)
+            questionChatActivationRequested = false
+        }
         state = state.copy(
             isLoading = false,
             isRefreshing = false,

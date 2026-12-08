@@ -26,11 +26,12 @@ object PostboxFcmTokenRegistration {
         registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(client = boundedPushHttpClient()),
         onProtocolMismatch: (ProtocolMismatch) -> Unit = {}
     ) {
-        FcmUnregistrationQueue(context).cancelConfigured(listOf(dev.pi.postbox.server.ConfiguredServer(baseUrl)))
+        FcmUnregistrationQueue(context).cancelConfigured(dev.pi.postbox.server.SharedPreferencesServerListStore(context.applicationContext).load())
         if (FirebaseApp.getApps(context.applicationContext).isEmpty()) return
 
         FirebaseMessaging.getInstance().token
-            .addOnSuccessListener { token -> upload(baseUrl, token, registrar, onProtocolMismatch) }
+            .addOnSuccessListener { token -> upload(baseUrl, token, registrar, onProtocolMismatch,
+                configuredServers = { dev.pi.postbox.server.SharedPreferencesServerListStore(context.applicationContext).load().mapTo(hashSetOf()) { it.id } }) }
             .addOnFailureListener { error -> Log.w(TAG, "Unable to obtain FCM token.", error) }
     }
 
@@ -63,22 +64,22 @@ object PostboxFcmTokenRegistration {
         }
     }
 
-    fun uploadAll(servers: List<dev.pi.postbox.server.ConfiguredServer>, token: String) {
-        scope.launch { registerTokenWithServers(servers, token) }
+    fun uploadAll(context: Context, servers: List<dev.pi.postbox.server.ConfiguredServer>, token: String) {
+        scope.launch { registerTokenWithServers(servers, token, configuredServers = {
+            dev.pi.postbox.server.SharedPreferencesServerListStore(context.applicationContext).load().mapTo(hashSetOf()) { it.id }
+        }) }
     }
 
     fun upload(
         baseUrl: String,
         token: String,
         registrar: FcmTokenRegistrar = OkHttpFcmTokenRegistrar(client = boundedPushHttpClient()),
-        onProtocolMismatch: (ProtocolMismatch) -> Unit = {}
+        onProtocolMismatch: (ProtocolMismatch) -> Unit = {},
+        configuredServers: () -> Set<String>
     ) {
         scope.launch {
             runCatching {
-                FcmEndpointOperations.run(baseUrl) {
-                    boundedPushProtocolClient(baseUrl).fetchHealth()
-                    registrar.register(baseUrl, token)
-                }
+                registerConfiguredToken(baseUrl, token, configuredServers, registrar)
             }
                 .onFailure { error ->
                     if (error is PostboxProtocolMismatchException) {

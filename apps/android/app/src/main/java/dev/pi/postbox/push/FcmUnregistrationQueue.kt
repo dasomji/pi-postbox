@@ -48,20 +48,21 @@ internal class FcmUnregistrationQueue(private val preferences: SharedPreferences
             save(entries().filter { it.attempts < MAX_ATTEMPTS && (it.createdAt == 0L || now - it.createdAt < MAX_AGE_MS) })
         }
         entries().filter { it.retryAt <= now }.map { pending -> async {
-            val success = withTimeoutOrNull(timeoutMs) {
-                try {
-                    FcmEndpointOperations.run(pending.baseUrl) {
+            // Waiting for registration/deletion ordering is not a network attempt.
+            val success = FcmEndpointOperations.run(pending.baseUrl) {
+                withTimeoutOrNull(timeoutMs) {
+                    try {
                         if (pending.baseUrl !in configuredServers()) {
                             verifyHealth(pending.baseUrl)
                             // Configuration may have changed while health I/O was in flight.
                             if (pending.baseUrl !in configuredServers()) unregister(pending.baseUrl, pending.token ?: currentToken)
                         }
+                        true
                     }
-                    true
-                }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { false }
-            } ?: false
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { false }
+                } ?: false
+            }
             synchronized(lock) {
                 // Do not resurrect an entry removed because this endpoint was re-added.
                 val current = entries()

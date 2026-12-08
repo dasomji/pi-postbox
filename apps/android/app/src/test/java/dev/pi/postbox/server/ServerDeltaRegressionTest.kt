@@ -20,12 +20,32 @@ class ServerDeltaRegressionTest {
         val mismatch = (ProtocolCompatibilityGate().decide("9.9.9", ProtocolMessageSource.STATE_STREAM) as ProtocolCompatibilityDecision.Incompatible).mismatch
         stream.emit(PostboxStateStreamStatus.IncompatibleProtocol(mismatch))
         assertNotNull(model.state.protocolMismatch)
+        val peerStream = DeltaStream()
+        val peer = QuestionWorkflowViewModel("https://host.example/", DeltaClient { snapshot.copy(requests = emptyList()) }, peerStream, backgroundScope)
+        peer.start(false); peerStream.emit(PostboxStateStreamStatus.Connected(snapshot.copy(requests = emptyList())))
+        val inbox = UnifiedQuestionInbox(listOf(ConfiguredServer("https://mac.example/") to model, ConfiguredServer("https://host.example/") to peer))
+        val updatedMismatch = (ProtocolCompatibilityGate().decide("9.9.8", ProtocolMessageSource.STATE_STREAM) as ProtocolCompatibilityDecision.Incompatible).mismatch
         model.refreshQuestions(); assertEquals(2, stream.starts)
+        stream.emit(PostboxStateStreamStatus.Disconnected("Paused"))
+        stream.emit(PostboxStateStreamStatus.Connecting)
+        stream.emit(PostboxStateStreamStatus.IncompatibleProtocol(updatedMismatch))
+        assertEquals(QuestionConnectionState.INCOMPATIBLE_PROTOCOL, model.state.connectionState)
+        assertFalse(model.state.isSyncing)
+        assertEquals("9.9.8", model.state.protocolMismatch!!.receivedVersion)
+        assertTrue(model.state.connectionMessage!!.contains("9.9.8"))
+        assertFalse(inbox.state.isSyncing)
         model.close(); model.start(false); assertEquals(3, stream.starts)
+        stream.emit(PostboxStateStreamStatus.Disconnected("Paused"))
+        stream.emit(PostboxStateStreamStatus.Connecting)
+        stream.emit(PostboxStateStreamStatus.IncompatibleProtocol(updatedMismatch.copy(receivedVersion = "9.9.7")))
+        assertEquals(QuestionConnectionState.INCOMPATIBLE_PROTOCOL, model.state.connectionState)
+        assertFalse(model.state.isSyncing)
+        assertFalse(inbox.state.isSyncing)
+        assertEquals("9.9.7", model.state.protocolMismatch!!.receivedVersion)
         stream.emit(PostboxStateStreamStatus.Connected(snapshot))
         assertNull(model.state.protocolMismatch)
         model.toggleOption("tailnet"); assertTrue(model.state.visibleQuestion!!.canSubmit)
-        model.dispose()
+        inbox.dispose()
     }
 
     @Test fun `alias probes run concurrently and live identities supersede cached identities`() = runTest {
@@ -57,6 +77,17 @@ class ServerDeltaRegressionTest {
             assertEquals(raw, prefs.values["verified_servers_corrupt_backup"])
             if (legacy == null) assertEquals(raw, prefs.values["verified_servers"])
         }
+    }
+
+    @Test fun `repeated corrupt loads keep an identical recovery backup without disk writes`() {
+        val prefs = MemoryPreferences()
+        prefs.values["verified_servers"] = "{invalid"
+        val store = SharedPreferencesServerListStore(prefs.preferences)
+        assertTrue(store.load().isEmpty())
+        val writes = prefs.writes
+        repeat(5) { assertTrue(store.load().isEmpty()) }
+        assertEquals(writes, prefs.writes)
+        assertEquals("{invalid", prefs.values["verified_servers_corrupt_backup"])
     }
 
     @Test fun `answer completion preserves a new selection on the same server another server or queue`() = runTest {

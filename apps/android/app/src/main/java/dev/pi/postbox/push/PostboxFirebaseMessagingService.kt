@@ -21,11 +21,12 @@ class PostboxFirebaseMessagingService : FirebaseMessagingService() {
         // fetch each verified endpoint and reconcile only its own authoritative state.
         kotlinx.coroutines.runBlocking {
             reconcileMultiServerPush(servers, message.data, onSnapshot = { server, snapshot ->
-                // A server removed during I/O must not resurrect its notifications/cache.
-                if (dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load().none { it.id == server.id }) return@reconcileMultiServerPush
-                notifier.cancelProtocolMismatch(server.id)
-                PrefetchedStateSnapshotCache.store(server.baseUrl, snapshot)
-                notifier.reconcileServer(server, snapshot.requests.filter { it.status == AskStatus.PENDING }.mapTo(linkedSetOf()) { it.requestId })
+                acceptConfiguredPushSnapshot(server, snapshot,
+                    configuredServers = { dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load().mapTo(hashSetOf()) { it.id } },
+                    onAccepted = {
+                        notifier.cancelProtocolMismatch(server.id)
+                        notifier.reconcileServer(server, snapshot.requests.filter { it.status == AskStatus.PENDING }.mapTo(linkedSetOf()) { it.requestId })
+                    })
             }, onCreated = { server, notification ->
                 if (dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load().any { it.id == server.id }) notifier.post(notification.forServer(server))
             }, onMismatch = { server, mismatch ->
@@ -37,7 +38,7 @@ class PostboxFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         val servers = dev.pi.postbox.server.SharedPreferencesServerListStore(applicationContext).load()
-        PostboxFcmTokenRegistration.uploadAll(servers, token)
+        PostboxFcmTokenRegistration.uploadAll(applicationContext, servers, token)
     }
 
 }
@@ -75,4 +76,17 @@ internal suspend fun reconcileMultiServerPush(
             }
         }
     }.forEach { it.await() }
+}
+
+/** Cache insertion and server removal use one lock, so late prefetch cannot restore removed data. */
+internal fun acceptConfiguredPushSnapshot(
+    server: dev.pi.postbox.server.ConfiguredServer,
+    snapshot: dev.pi.postbox.protocol.StateSnapshot,
+    configuredServers: () -> Set<String>,
+    onAccepted: () -> Unit = {}
+): Boolean = synchronized(dev.pi.postbox.server.ServerConfigurationLock.lock) {
+    if (server.id !in configuredServers()) return@synchronized false
+    PrefetchedStateSnapshotCache.store(server.baseUrl, snapshot)
+    onAccepted()
+    true
 }
