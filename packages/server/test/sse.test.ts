@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- open() connects the test SSE client to its isolated server; no repository files are read.
 import { StateSnapshotSchema, type ExtensionClientMessage, type StateSnapshot } from "@pi-postbox/protocol";
 import type { FastifyInstance } from "fastify";
 import WebSocket from "ws";

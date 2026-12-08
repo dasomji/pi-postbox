@@ -347,29 +347,33 @@ test("docs-only changes omit declared temporary-file readers", () => {
   }
 });
 
-test("unclassified filesystem reads select broad gates, including for docs", () => {
-  const f = selectionFixture();
-  try {
-    const pkg = JSON.parse(readFileSync(join(f.root, "package.json"), "utf8"));
-    pkg.workspaces = ["packages/*", "apps/*"];
-    f.put(
-      "apps/web/package.json",
-      '{"name":"@pi-postbox/web","scripts":{"check":"node -e 0"}}',
-    );
-    pkg.scripts.test = `node -e "throw Error('broad suite selected')"`;
-    f.put("package.json", JSON.stringify(pkg));
-    f.put(
-      "packages/protocol/package.json",
-      '{"name":"@pi-postbox/protocol","scripts":{"build":"node -e 0"}}',
-    );
-    f.put(
-      "packages/server/test/uncertain.test.ts",
-      `import {readFileSync} from 'node:fs'; export const read = path => readFileSync(path);`,
-    );
-    const p = f.run("README.md", "# Fixture\n", "# Updated\n");
-    assert.notEqual(p.status, 0, p.stdout + p.stderr);
-    assert.match(p.stdout + p.stderr, /broad suite selected/);
-  } finally {
-    rmSync(f.root, { recursive: true, force: true });
-  }
-});
+for (const access of [
+  "import {readFileSync} from 'node:fs'; export const read = path => readFileSync(path);",
+  "export const unknown = () => unfamiliarReader('README.md');",
+  "export const unknown = () => unfamiliarRunner('scripts/check-docs.mjs');",
+])
+  test(`unclassified access selects broad gates on docs edits: ${access}`, () => {
+    const f = selectionFixture();
+    try {
+      const pkg = JSON.parse(
+        readFileSync(join(f.root, "package.json"), "utf8"),
+      );
+      pkg.workspaces = ["packages/*", "apps/*"];
+      f.put(
+        "apps/web/package.json",
+        '{"name":"@pi-postbox/web","scripts":{"check":"node -e 0"}}',
+      );
+      pkg.scripts.test = `node -e "throw Error('broad suite selected')"`;
+      f.put("package.json", JSON.stringify(pkg));
+      f.put(
+        "packages/protocol/package.json",
+        '{"name":"@pi-postbox/protocol","scripts":{"build":"node -e 0"}}',
+      );
+      f.put("packages/server/test/uncertain.test.ts", access);
+      const p = f.run("README.md", "# Fixture\n", "# Updated\n");
+      assert.notEqual(p.status, 0, p.stdout + p.stderr);
+      assert.match(p.stdout + p.stderr, /broad suite selected/);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
