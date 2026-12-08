@@ -1,21 +1,63 @@
 name: Publish Package
 
 on:
-  push:
-    branches:
-      - main
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
-  id-token: write
+
+env:
+  POSTBOX_RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
 
 jobs:
+  release:
+    # CI's validate and android jobs are unconditional and together run check:full.
+    # workflow_run uses the default-branch workflow/SHA, not the tested revision.
+    # Skip superseded completions so npm provenance also identifies tested source.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.head_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - name: Check out tested revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Verify release SHA and read version
+        id: package
+        run: |
+          test "$(git rev-parse HEAD)" = "$POSTBOX_RELEASE_SHA"
+          node -p '"version=" + require("./package.json").version' >> "$GITHUB_OUTPUT"
+
   publish:
+    needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    # Serialize retries/recovery for each version, without cancelling other versions.
+    concurrency:
+      group: npm-publish-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
     steps:
-      - name: Check out repository
+      - name: Check out tested revision
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Verify release SHA
+        run: test "$(git rev-parse HEAD)" = "$POSTBOX_RELEASE_SHA"
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -66,5 +108,23 @@ jobs:
       - name: Inspect package contents
         run: npm pack --dry-run
 
+      - name: Check whether version is already published
+        id: registry
+        run: |
+          package=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          result=$(mktemp)
+          if npm view "$package@$version" version --json --registry=https://registry.npmjs.org > "$result"; then
+            node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1])) !== process.argv[2]) process.exit(1)' "$result" "$version"
+            echo "$package@$version is already published; skipping."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1])).error?.code !== "E404") process.exit(1)' "$result"; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            cat "$result" >&2
+            exit 1
+          fi
+
       - name: Publish to npm
-        run: npm publish --access public
+        if: steps.registry.outputs.published == 'false'
+        run: npm publish --access public --provenance
