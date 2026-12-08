@@ -264,3 +264,5 @@ export type { IncompatibleProtocolResponse, VersionedStateSnapshot } from "./ver
 
 export * from "./images.js";
 export * from "./settings.js";
+
+export { QUESTION_CHAT_HEARTBEAT_INTERVAL_MS, QuestionChatHeartbeatSchema } from "./chat.js";

@@ -19,7 +19,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe("Question Chat snapshot discovery", () => {
   it("returns a running snapshot without issuing an activation request", async () => {
@@ -69,6 +69,7 @@ describe("Question Chat snapshot discovery", () => {
       constructor() {
         source = this;
       }
+      addEventListener(): void {}
       close(): void {}
     }
     vi.stubGlobal("EventSource", FakeEventSource);
@@ -78,6 +79,7 @@ describe("Question Chat snapshot discovery", () => {
     await connection.ready;
     source.onerror?.();
     expect(events).toEqual([{ requestId: "question-offline", type: "transport", state: "offline" }]);
+    connection.close();
   });
 
   it("delivers protocol-stamped transport events from the server", async () => {
@@ -87,6 +89,7 @@ describe("Question Chat snapshot discovery", () => {
       onerror: (() => void) | null = null;
       onmessage: ((event: MessageEvent) => void) | null = null;
       constructor() { source = this; }
+      addEventListener(): void {}
       close(): void {}
     }
     vi.stubGlobal("EventSource", FakeEventSource);

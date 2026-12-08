@@ -28,7 +28,7 @@ Current protocol payloads contain no top-level handoff `context`. Database start
 | `GET /api/requests/:requestId/chat` | Fetch the current normalized Question Chat snapshot. |
 | `POST /api/requests/:requestId/chat/messages` | Start an idle Question Chat turn or steer the active turn, using a stable browser command id. |
 | `POST /api/requests/:requestId/chat/stop` | Abort only the active Question Chat turn, using a stable browser command id. |
-| `GET /api/requests/:requestId/chat/events` | Stream normalized Question Chat lifecycle/message events plus transient online/offline transport state over SSE. |
+| `GET /api/requests/:requestId/chat/events` | Stream normalized Question Chat lifecycle/message events plus transient online/offline transport state over SSE; advertise and repeat a named heartbeat every 15 seconds. |
 | `POST /api/machines/:machineId/rename` | Persist dashboard-side machine alias. |
 | `POST /api/projects/:projectId/rename` | Persist dashboard-side project alias. |
 | `GET /api/history` | Recent terminal decision history. |
@@ -66,7 +66,37 @@ Android validates version-neutral evidence before invoking a version-specific de
 
 ## Question Chat browser and relay protocol
 
-The browser activates a fresh session with `POST /api/requests/:requestId/chat`. Activation and `GET /api/requests/:requestId/chat` return the initial normalized snapshot. The browser then subscribes to `GET /api/requests/:requestId/chat/events` for incremental lifecycle, message, tool, and online/offline transport events. The stream begins with a connection comment; it does not replay a private transcript, so clients resynchronize from a fresh snapshot if a runtime sequence has a gap.
+The browser activates a fresh session with `POST /api/requests/:requestId/chat`. Activation and `GET /api/requests/:requestId/chat` return the initial normalized snapshot. The browser then subscribes to `GET /api/requests/:requestId/chat/events` for incremental lifecycle, message, tool, and online/offline transport events. The stream begins with a connection comment followed immediately by a named `heartbeat`
+event with JSON `{ protocolVersion, intervalMs: 15000 }`, repeated every 15 seconds.
+The named event advertises heartbeat support separately from sequenced runtime and
+online/offline events. It carries no Question content or sequence. Older clients
+ignore it. The stream does not replay a private transcript, so clients open/buffer
+a new subscription and fetch a fresh snapshot on reconnect or a runtime sequence gap.
+
+Web and Android keep a watchdog per Chat subscription (and therefore per server
+binding). A valid heartbeat or matching Chat event renews the 45-second silence
+deadline: three missed advertised intervals close the old subscription and use the
+existing Chat reconnect/resync path. Unknown named events and malformed or foreign
+Question frames cannot extend it. Android also sends HTTP/2 pings every 15 seconds.
+A heartbeat is consumed inside the transport, never delivered as a runtime event:
+it cannot reset Android's reconnect budget early. The owner's 60-second healthy
+ONLINE timer still resets that budget; it is longer than the 45-second silence
+bound, so a stream that connects and then goes silent exhausts the budget instead
+of reconnecting forever. Keepalives do not prove that the extension runtime has
+delivered output.
+
+Legacy servers send only an opening comment; that comment does not advertise
+periodic Chat keepalives. Without a heartbeat, 45 seconds of silence triggers a
+compatible `/healthz` probe with a four-second whole-response deadline, using the
+stream's own HTTP client on Android. Success grants a bounded three-minute grace
+period before reconnecting; subsequent Chat traffic cannot extend the grace.
+This avoids repeated 45-second disconnects on idle legacy servers while bounding
+a silent half-open subscription even if health uses a different connection. A
+valid heartbeat immediately ends legacy grace and restores the 45-second bound.
+Closing/replacing a subscription cancels its watchdog and health probe; late
+results cannot change a new binding. Today this legacy path is defensive: Android
+0.6.4 requires protocol 0.1.13 exactly and refuses older servers before opening a
+Chat stream, and the web UI is always served by the same server build.
 
 Messages use `POST /api/requests/:requestId/chat/messages` with `{ "clientCommandId": "...", "message": "..." }`; Stop uses `POST /api/requests/:requestId/chat/stop` with the same bounded `clientCommandId` shape. The id makes retries idempotent. An accepted send returns `mode: "turn" | "steer"`; commands are rejected while the extension is offline rather than queued. This is a coordinated pre-release wire rename: server, extension, and browser ship together, and the former mode term is not accepted.
 
@@ -341,7 +371,7 @@ Package-local autostart is a client recovery behavior for `write_question` and t
 - Treat `requestId`, `sessionId`, `machineId`, and `projectId` as stable protocol identifiers.
 - Handle unknown fields gracefully.
 - Use `/healthz` to confirm service and protocol version before relying on newer fields.
-- Package 0.5.36 uses protocol 0.1.12 and Android 0.6.3 (versionCode 20). Android 0.6.2 connects to several Postbox servers at once (unified inbox) and disables decisions for offline servers. Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
+- Package 0.5.37 uses protocol 0.1.13 and Android 0.6.4 (versionCode 21). Android 0.6.2 connects to several Postbox servers at once (unified inbox) and disables decisions for offline servers. Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
 - Question Chat uses `forkKind: "fresh"`. Legacy exact-fork manifests are discarded on recovery; update the server, extension and clients together.
 - Package version 0.2.6 retains protocol compatibility version 0.1.8 and updates Android 0.4.1 to submit the current Question revision required by the Answer endpoint. Package version 0.2.5 retains protocol compatibility version 0.1.8, prevents stale durable owner counts from hiding locally tracked open Questions in status surfaces, makes published package updates robust on npm 11, and prebuilds the shared protocol before clean-checkout test runs. Package version 0.2.3 retains protocol compatibility version 0.1.8 and adds validated npm Trusted Publishing from pushes to the main branch through GitHub Actions OIDC. Package version 0.2.2 retained protocol compatibility version 0.1.8 and changed release packaging metadata only. Package version 0.2.1 introduced protocol compatibility version 0.1.8, adds server-enforced bulk-read limits and paged status/history/owner envelopes, emits compact stateless cursors, and omits inactive owners by default. Matching extension/server/protocol builds are required. Package version 0.2.0 used protocol 0.1.7, merged Question creation and updates into the model-facing `write_question` tool, and extended create receipts with current content/ownership revisions and lifecycle status. Package version 0.1.9 used protocol 0.1.6 and required ambiguity on new Questions, simplified model-facing parent/expiry fields, renamed legacy option `meaning` to `impact`, removed top-level handoff context and per-option context, removed reconstructed Question Chat, and used exact-fork Chat only. Package version 0.1.8 added single-Question receipt disposition and suppressed autostart when exact live-profile identity proved that `/reload` retained an incompatible protocol dependency; a full Pi restart was then required. Package version 0.1.7 added compact recovery views, explicit exact-owner schemas, and a compact model-facing update schema.
 - V1 has no app-level authentication; restrict network reachability with Tailscale/lizardtail or an external auth proxy.

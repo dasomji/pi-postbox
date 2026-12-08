@@ -1,3 +1,4 @@
+import { QuestionChatStreamWatchdog } from "./questionChatStreamWatchdog";
 import { AvailableChatModelsSchema, PostboxSettingsSchema, UpdatePostboxSettingsSchema, type PostboxSettings } from "@pi-postbox/protocol";
 import {
   HealthResponseSchema,
@@ -12,6 +13,7 @@ import {
   type StateSnapshot
 } from "@pi-postbox/protocol";
 import {
+  QuestionChatHeartbeatSchema,
   QuestionChatActivationResponseSchema,
   QuestionChatStreamEventSchema,
   QuestionChatSendHttpResponseSchema,
@@ -194,33 +196,71 @@ export interface QuestionChatEventConnection {
 }
 
 export function connectQuestionChatEvents(requestId: string, onEvent: (event: QuestionChatStreamEvent) => void): QuestionChatEventConnection {
-  const source = new EventSource(`/api/requests/${encodeURIComponent(requestId)}/chat/events`);
+  let source: EventSource;
+  let closed = false;
   let opened = false;
-  let rejectReady: ((error: Error) => void) | undefined;
-  const ready = new Promise<void>((resolve, reject) => {
-    rejectReady = reject;
-    source.onopen = () => {
+  let watchdog: QuestionChatStreamWatchdog | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveReady!: () => void;
+  let rejectReady!: (error: Error) => void;
+  const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const open = () => {
+    if (closed) return;
+    const current = new EventSource(`/api/requests/${encodeURIComponent(requestId)}/chat/events`);
+    source = current;
+    let retired = false;
+    const isCurrent = () => !closed && !retired && source === current;
+    const offline = () => onEvent({ requestId, type: "transport", state: "offline" });
+    current.onopen = () => {
+      if (!isCurrent()) return;
+      watchdog?.close();
+      watchdog = new QuestionChatStreamWatchdog(fetchHealth, () => {
+        if (!isCurrent()) return;
+        retired = true;
+        current.close();
+        reconnectTimer = setTimeout(open, 1_000);
+        offline();
+      });
+      const reconnected = opened;
       opened = true;
-      resolve();
+      resolveReady();
+      // The lifecycle opens/buffers a new subscription and takes a fresh snapshot.
+      if (reconnected) onEvent({ requestId, type: "transport", state: "online" });
     };
-    source.onerror = () => {
-      if (!opened) reject(new Error("Question Chat event stream is unavailable."));
-      else onEvent({ requestId, type: "transport", state: "offline" });
+    current.onerror = () => {
+      if (!isCurrent()) return;
+      watchdog?.close();
+      if (!opened) rejectReady(new Error("Question Chat event stream is unavailable."));
+      else offline(); // Native EventSource reconnect will emit open, then resynchronize.
     };
-  });
-  source.onmessage = (message) => {
-    try {
-      const parsed = QuestionChatStreamEventSchema.safeParse(JSON.parse(message.data));
-      if (parsed.success) onEvent(parsed.data);
-    } catch {
-      // Ignore malformed transient frames; the next snapshot can resynchronize.
-    }
+    current.addEventListener("heartbeat", (message) => {
+      if (!isCurrent()) return;
+      try {
+        if (QuestionChatHeartbeatSchema.safeParse(JSON.parse((message as MessageEvent).data)).success) watchdog?.activity(true);
+      } catch { /* Invalid/unknown keepalives cannot extend liveness. */ }
+    });
+    current.onmessage = (message) => {
+      if (!isCurrent()) return;
+      try {
+        const parsed = QuestionChatStreamEventSchema.safeParse(JSON.parse(message.data));
+        if (parsed.success && parsed.data.requestId === requestId) {
+          watchdog?.activity();
+          onEvent(parsed.data);
+        }
+      } catch {
+        // Ignore malformed transient frames; the next snapshot can resynchronize.
+      }
+    };
   };
+  open();
   return {
     ready,
     close: () => {
+      closed = true;
+      clearTimeout(reconnectTimer);
+      watchdog?.close();
       source.close();
-      if (!opened) rejectReady?.(new Error("Question Chat event stream closed before connecting."));
+      if (!opened) rejectReady(new Error("Question Chat event stream closed before connecting."));
     }
   };
 }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
 import { openPostboxDatabase } from "../src/db/database.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPostboxApp } from "../src/app.js";
 
 const apps: FastifyInstance[] = [];
@@ -14,6 +14,7 @@ const sockets: WebSocket[] = [];
 afterEach(async () => {
   for (const socket of sockets.splice(0)) socket.close();
   for (const app of apps.splice(0)) await app.close();
+  vi.useRealTimers();
 });
 
 function listenerPort(app: FastifyInstance): number {
@@ -547,6 +548,25 @@ describe("Question Chat activation relay", () => {
     if (snapshotCommand.type !== "chat.snapshot") throw new Error("Expected retained active snapshot command");
     socket.send(JSON.stringify({ type: "chat.snapshot", requestId: snapshotCommand.requestId, payload: readySnapshot() } satisfies ExtensionClientMessage));
     expect((await snapshot).statusCode).toBe(200);
+  });
+
+  it("advertises and repeats Chat heartbeats while idle, then clears the timer on shutdown", async () => {
+    const { app, socket } = await setup();
+    await activateChat(app, socket);
+    // Fake interval scheduling only: socket reads and test deadlines stay real.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const response = await fetch(`http://127.0.0.1:${listenerPort(app)}/api/requests/ask-chat/chat/events`);
+    const events = createSseReader(response);
+    const heartbeat = { protocolVersion: PROTOCOL_VERSION, intervalMs: 15_000 };
+    expect(await events.next(true)).toEqual(heartbeat);
+    for (let index = 0; index < 3; index++) {
+      const frame = events.next(true);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await frame).toEqual(heartbeat);
+    }
+    await app.close();
+    expect(vi.getTimerCount()).toBe(0);
+    await events.close();
   });
 
   it("fetches the extension-fork snapshot before streaming later normalized events over question SSE", async () => {
@@ -1336,19 +1356,19 @@ describe("Question Chat activation relay", () => {
   });
 });
 
-function createSseReader(response: Response): { next(): Promise<any>; close(): Promise<void> } {
+function createSseReader(response: Response): { next(includeHeartbeat?: boolean): Promise<any>; close(): Promise<void> } {
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Expected SSE body");
   let buffer = "";
   return {
-    async next(): Promise<any> {
+    async next(includeHeartbeat = false): Promise<any> {
       while (true) {
         const boundary = buffer.indexOf("\n\n");
         if (boundary >= 0) {
           const frame = buffer.slice(0, boundary);
           buffer = buffer.slice(boundary + 2);
           const data = frame.split("\n").find((line) => line.startsWith("data: "))?.slice(6);
-          if (data) return JSON.parse(data);
+          if (data && (includeHeartbeat || !frame.startsWith("event: heartbeat"))) return JSON.parse(data);
           continue;
         }
         const next = await reader.read();

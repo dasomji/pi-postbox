@@ -1,5 +1,8 @@
 package dev.pi.postbox.questionchat
 
+import dev.pi.postbox.protocol.GeneratedPostboxProtocolContract
+import dev.pi.postbox.protocol.StateStreamWatchdog
+import dev.pi.postbox.protocol.stateStreamHealthProbe
 import dev.pi.postbox.protocol.toPostboxBaseUrl
 import dev.pi.postbox.protocol.withPathSegments
 import dev.pi.postbox.protocol.POSTBOX_CLIENT_PROTOCOL_VERSION_HEADER
@@ -13,14 +16,16 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import okhttp3.Call
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Response
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,18 +40,29 @@ interface QuestionChatEventTransport {
     fun open(requestId: String, onFact: (QuestionChatEventTransportFact) -> Unit): QuestionChatEventConnection
 }
 
-class OkHttpQuestionChatEventTransport(
+class OkHttpQuestionChatEventTransport internal constructor(
     baseUrl: String,
-    private val httpClient: OkHttpClient = defaultQuestionChatEventHttpClient(),
-    private val compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate()
+    private val newCall: (Request) -> QuestionChatStreamCall,
+    private val compatibilityGate: ProtocolCompatibilityGate,
+    private val dispatcher: CoroutineDispatcher,
+    private val monotonicTimeMs: () -> Long,
+    private val probeHealth: suspend () -> Unit
 ) : QuestionChatEventTransport {
+    constructor(
+        baseUrl: String,
+        httpClient: OkHttpClient = defaultQuestionChatEventHttpClient(),
+        compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate()
+    ) : this(baseUrl, { OkHttpQuestionChatStreamCall(httpClient, it) }, compatibilityGate,
+        Dispatchers.IO, { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) },
+        stateStreamHealthProbe(baseUrl, httpClient, compatibilityGate))
+
     private val base: HttpUrl = baseUrl.toPostboxBaseUrl()
 
     override fun open(
         requestId: String,
         onFact: (QuestionChatEventTransportFact) -> Unit
     ): QuestionChatEventConnection {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
         val ready = CompletableDeferred<Unit>()
         val request = Request.Builder()
             .url(base.withPathSegments(listOf("api", "requests", requestId, "chat", "events")))
@@ -54,42 +70,55 @@ class OkHttpQuestionChatEventTransport(
             .header(POSTBOX_CLIENT_PROTOCOL_VERSION_HEADER, compatibilityGate.supportedVersion)
             .get()
             .build()
-        val call = httpClient.newCall(request)
+        val call = newCall(request)
         val job = scope.launch {
+            var watchdog: StateStreamWatchdog? = null
             try {
                 call.execute().use { response ->
                     compatibilityGate.requireCompatibleHttpResponse(
                         statusCode = response.code,
                         rawMessage = "",
-                        responseProtocolVersion = response.header(POSTBOX_PROTOCOL_VERSION_HEADER),
+                        responseProtocolVersion = response.protocolVersion,
                         source = ProtocolMessageSource.QUESTION_CHAT_STREAM
                     )
-                    if (!response.isSuccessful) {
-                        val body = response.body ?: throw QuestionChatTransportException("Missing Question Chat stream error")
+                    if (response.code !in 200..299) {
                         val decoded = compatibilityGate.decodeHttpResponse(
-                            rawMessage = body.readUtf8Bounded(QuestionChatTransportLimits.SMALL_JSON_BODY_MAX_BYTES),
+                            rawMessage = response.readErrorBody(),
                             statusCode = response.code,
-                            responseProtocolVersion = response.header(POSTBOX_PROTOCOL_VERSION_HEADER),
+                            responseProtocolVersion = response.protocolVersion,
                             source = ProtocolMessageSource.QUESTION_CHAT_STREAM
                         ) { it }
                         val error = (parseSnapshotEnvelope(decoded) as? SnapshotEnvelope.Unavailable)?.error
                             ?: throw QuestionChatTransportException("Invalid Question Chat stream error")
                         throw QuestionChatUnavailableException(error)
                     }
+                    // The owner separately bounds open/snapshot bootstrap. Chat has no
+                    // initial state frame; opening enables the legacy health fallback.
+                    val liveness = StateStreamWatchdog(scope, monotonicTimeMs, probeHealth) { call.cancel() }
+                    watchdog = liveness
+                    liveness.onState()
                     ready.complete(Unit)
                     onFact(QuestionChatEventTransportFact.Open)
-                    val body = response.body ?: throw QuestionChatTransportException("Missing Question Chat event stream body")
-                    val parser = QuestionChatSseParser(body.source())
                     var incompatible = false
                     while (true) {
-                        val payload = try {
-                            parser.readNextEventData()
+                        val frame = try {
+                            response.readFrame()
                         } catch (error: QuestionChatTransportException) {
                             onFact(QuestionChatEventTransportFact.Stale(error))
                             break
                         } ?: break
                         try {
-                            val event = compatibilityGate.decodeVersioned(payload, ProtocolMessageSource.QUESTION_CHAT_STREAM) {
+                            if (frame.name != null && frame.name != "message" && frame.name != "heartbeat") continue
+                            if (frame.name == "heartbeat") {
+                                compatibilityGate.decodeVersioned(frame.data, ProtocolMessageSource.QUESTION_CHAT_STREAM) {
+                                    val heartbeat = parseJsonObject(it)
+                                    if (heartbeat["intervalMs"]?.jsonPrimitive?.intOrNull == GeneratedPostboxProtocolContract.QUESTION_CHAT_HEARTBEAT_INTERVAL_MS) {
+                                        liveness.onKeepalive()
+                                    }
+                                }
+                                continue // Transport keepalive is never an owner's live runtime event.
+                            }
+                            val event = compatibilityGate.decodeVersioned(frame.data, ProtocolMessageSource.QUESTION_CHAT_STREAM) {
                                 parseQuestionChatStreamEvent(parseJsonObject(it))
                             }
                             if (event.requestId != requestId) {
@@ -100,6 +129,7 @@ class OkHttpQuestionChatEventTransport(
                                 )
                                 continue
                             }
+                            liveness.onState()
                             onFact(QuestionChatEventTransportFact.Event(event))
                         } catch (error: PostboxProtocolMismatchException) {
                             onFact(QuestionChatEventTransportFact.IncompatibleProtocol(error.mismatch))
@@ -117,6 +147,8 @@ class OkHttpQuestionChatEventTransport(
             } catch (error: Throwable) {
                 if (!ready.isCompleted) ready.completeExceptionally(error)
                 onFact(QuestionChatEventTransportFact.Failure(error))
+            } finally {
+                watchdog?.close()
             }
         }
         return object : QuestionChatEventConnection {
@@ -139,7 +171,35 @@ fun defaultQuestionChatEventHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .writeTimeout(5, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.SECONDS)
     .callTimeout(0, TimeUnit.SECONDS)
+    .pingInterval(15, TimeUnit.SECONDS)
     .build()
+
+/** Suspendable boundary keeps the real parser limits and allows virtual-time lifecycle tests. */
+internal interface QuestionChatStreamCall {
+    suspend fun execute(): QuestionChatStreamResponse
+    fun cancel()
+}
+internal data class QuestionChatSseFrame(val name: String?, val data: String)
+internal interface QuestionChatStreamResponse : Closeable {
+    val code: Int
+    val protocolVersion: String?
+    suspend fun readErrorBody(): String
+    suspend fun readFrame(): QuestionChatSseFrame?
+}
+private class OkHttpQuestionChatStreamCall(client: OkHttpClient, request: Request) : QuestionChatStreamCall {
+    private val call = client.newCall(request)
+    override fun cancel() = call.cancel()
+    override suspend fun execute(): QuestionChatStreamResponse = OkHttpQuestionChatStreamResponse(call.execute())
+}
+private class OkHttpQuestionChatStreamResponse(private val response: Response) : QuestionChatStreamResponse {
+    private val parser by lazy { QuestionChatSseParser(response.body?.source() ?: throw IOException("Missing Question Chat event stream body")) }
+    override val code get() = response.code
+    override val protocolVersion get() = response.header(POSTBOX_PROTOCOL_VERSION_HEADER)
+    override suspend fun readErrorBody(): String = response.body?.readUtf8Bounded(QuestionChatTransportLimits.SMALL_JSON_BODY_MAX_BYTES)
+        ?: throw IOException("Missing Question Chat stream error")
+    override suspend fun readFrame(): QuestionChatSseFrame? = parser.readNextFrame()
+    override fun close() = response.close()
+}
 
 private class QuestionChatSseParser(
     private val source: BufferedSource
@@ -148,7 +208,7 @@ private class QuestionChatSseParser(
         .onMalformedInput(CodingErrorAction.REPORT)
         .onUnmappableCharacter(CodingErrorAction.REPORT)
 
-    fun readNextEventData(): String? {
+    fun readNextFrame(): QuestionChatSseFrame? {
         var eventName: String? = null
         val dataLines = mutableListOf<String>()
         var fieldCount = 0
@@ -162,7 +222,14 @@ private class QuestionChatSseParser(
                     dataBytes = 0
                     continue
                 }
-                return dataLines.joinToString("\n")
+                if (eventName == null || eventName in setOf("message", "heartbeat")) {
+                    return QuestionChatSseFrame(eventName, dataLines.joinToString("\n"))
+                }
+                eventName = null
+                dataLines.clear()
+                fieldCount = 0
+                dataBytes = 0
+                continue
             }
             fieldCount += 1
             if (fieldCount > QuestionChatTransportLimits.SSE_FIELD_COUNT_MAX) {
@@ -176,15 +243,13 @@ private class QuestionChatSseParser(
             when (field) {
                 "event" -> eventName = value
                 "data" -> {
-                    if (eventName == null || eventName == "ignored" || eventName == "message") {
-                        dataLines += value
-                        if (dataLines.size > QuestionChatTransportLimits.SSE_DATA_LINE_COUNT_MAX) {
-                            throw QuestionChatTransportException("Question Chat SSE event exceeded data line limit")
-                        }
-                        dataBytes += value.encodeToByteArray().size
-                        if (dataBytes > QuestionChatTransportLimits.SSE_EVENT_DATA_MAX_BYTES) {
-                            throw QuestionChatTransportException("Question Chat SSE event exceeded data limit")
-                        }
+                    dataLines += value
+                    if (dataLines.size > QuestionChatTransportLimits.SSE_DATA_LINE_COUNT_MAX) {
+                        throw QuestionChatTransportException("Question Chat SSE event exceeded data line limit")
+                    }
+                    dataBytes += value.encodeToByteArray().size
+                    if (dataBytes > QuestionChatTransportLimits.SSE_EVENT_DATA_MAX_BYTES) {
+                        throw QuestionChatTransportException("Question Chat SSE event exceeded data limit")
                     }
                 }
                 else -> Unit

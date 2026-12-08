@@ -3,8 +3,8 @@
 Start with the [install guide](../../apps/android/README.md) and
 [verification contract](verify.md). The app is independent of npm release identity:
 read `versionName`/`versionCode` in `app/build.gradle.kts` and the protocol package
-before reporting compatibility. Currently those are Android **0.6.3 (20)** and
-protocol **0.1.12**. A root npm patch does not automatically bump the APK.
+before reporting compatibility. Currently those are Android **0.6.4 (21)** and
+protocol **0.1.13**. A root npm patch does not automatically bump the APK.
 
 ## Generated boundary and temporary Chat state
 
@@ -52,7 +52,24 @@ cancellable bounded I/O. `QuestionChatOwner.kt` alone owns selected-question
 bootstrap, snapshot/event sequencing, reconnect and stale-generation rejection.
 Open/buffer SSE before fetching the authoritative snapshot; reconnect must take a
 new snapshot before applying events. Keep this separate from the dashboard state
-stream. Backgrounding closes stream/bootstrap/reconnect work; an already-dispatched
+stream. Chat reuses the state stream's monotonic watchdog per subscription: the
+initial named `heartbeat` advertises a 15-second interval, and valid heartbeats or
+matching Chat events renew the 45-second deadline. Timeout cancels only that
+binding's call and follows the owner's existing backoff and fresh snapshot path.
+Heartbeats are consumed by the transport and never count as a live runtime event
+for reconnect-budget reset; the owner's 60-second healthy ONLINE reset still
+applies. It deliberately exceeds the 45-second silence bound, so a stream that
+connects and then goes silent is cut before it can refill the budget. The Chat HTTP client sends HTTP/2 pings every 15 seconds.
+
+The legacy Chat opening comment is not a periodic keepalive advertisement. Without
+a named heartbeat, silence triggers a four-second compatible health probe and
+at most three minutes of grace before reconnecting, as on the state stream.
+Traffic cannot extend that grace. A heartbeat restores the normal silence bound.
+Close, pause, replacement and disposal cancel the probe/watchdog along with the
+stream. `QuestionChatLivenessTest` covers transport silence, cancellation,
+legacy fallback, per-server isolation and owner reconnect/resync with virtual time.
+
+Backgrounding closes stream/bootstrap/reconnect work; an already-dispatched
 command may finish within its 70-second deadline while paused. Terminal resolution,
 key replacement and disposal cancel it and reject stale ACKs.
 
@@ -91,7 +108,8 @@ private data.
 EOF, failure and invalid/gapped frames close the old stream before reconnect.
 Consecutive failed retries wait 0.5, 1, 2, 4 and 8 seconds, then require explicit
 Retry. An ONLINE snapshot alone does not reset that budget: the stream must remain
-online for 30 seconds or deliver a live runtime event. Rapid snapshot/EOF cycles
+online for 60 seconds (longer than the 45-second silence bound) or deliver a
+live runtime event. Rapid snapshot/EOF cycles
 therefore exhaust the budget. Backgrounding cancels the delay. A `chat_not_started` result requires
 explicit **Start Chat**; discovery/reconnect cannot silently create a new runtime.
 Stream opening has a 10-second deadline and the fresh snapshot has a 15-second

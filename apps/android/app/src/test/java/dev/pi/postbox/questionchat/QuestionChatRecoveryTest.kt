@@ -122,7 +122,7 @@ class QuestionChatRecoveryTest {
         val f = Fixture(this)
         f.start()
         repeat(8) { index ->
-            advanceTimeBy(30_000); runCurrent() // An ONLINE snapshot alone does not reset the budget.
+            advanceTimeBy(HEALTHY_STREAM_RESET_MS); runCurrent() // An ONLINE snapshot alone does not reset the budget.
             f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
             advanceTimeBy(499); runCurrent()
             assertEquals(index + 1, f.transport.connections.size)
@@ -131,6 +131,23 @@ class QuestionChatRecoveryTest {
             assertEquals(QuestionChatConnectionState.ONLINE, f.owner.state.value.session?.connection)
         }
         assertEquals(1, f.transport.maxActive)
+    }
+
+    @Test fun streamsThatGoSilentAfterConnectingExhaustTheBudget() = runTest {
+        assertTrue(HEALTHY_STREAM_RESET_MS > dev.pi.postbox.protocol.StateStreamWatchdog.SILENCE_TIMEOUT_MS)
+        val f = Fixture(this)
+        f.start()
+        // Each fresh stream reaches ONLINE, then the silence watchdog cuts it before
+        // the healthy-stream reset can refill the budget.
+        repeat(10) {
+            advanceTimeBy(dev.pi.postbox.protocol.StateStreamWatchdog.SILENCE_TIMEOUT_MS); runCurrent()
+            f.transport.fact(QuestionChatEventTransportFact.Failure(IOException("silent stream")))
+            advanceTimeBy(1_000); runCurrent()
+        }
+        assertEquals(3, f.transport.connections.size)
+        assertTrue(f.transport.connections.all { it.closed })
+        f.owner.dispatch(QuestionChatIntent.Retry)
+        assertEquals(4, f.transport.connections.size)
     }
 
     @Test fun consecutiveFailedResyncsExhaustBoundedRetryBudget() = runTest {
