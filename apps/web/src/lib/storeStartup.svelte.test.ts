@@ -79,6 +79,65 @@ afterEach(() => {
 });
 
 describe("dashboard live-state bootstrap", () => {
+  it("releases a hung visibility refresh and shared notification read so recovery can retry", async () => {
+    vi.useFakeTimers();
+    let hanging = true;
+    let signal: AbortSignal | null | undefined;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/healthz") return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
+      if (hanging) {
+        signal = init?.signal;
+        return new Promise<Response>(() => {}); // Even a transport ignoring abort cannot hold callers.
+      }
+      return Response.json(SNAPSHOT);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      FakeEventSource.instances[0]!.emitState(SNAPSHOT);
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      const notification = store.openRequestFromNotification("ask-notification");
+      expect(fetcher.mock.calls.filter(([url]) => url === "/api/state")).toHaveLength(1);
+      const visibilitySignal = signal;
+      await vi.advanceTimersByTimeAsync(4_000);
+      await notification;
+      expect(visibilitySignal?.aborted).toBe(true);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.pendingRequests).toHaveLength(1);
+      hanging = false;
+      await store.openRequestFromNotification("ask-notification");
+      expect(store.selection).toEqual({ kind: "request", requestId: "ask-notification" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(store.connection.status).toBe("connected");
+      expect(store.syncing).toBe(false);
+    } finally { stop(); }
+  });
+
+  it("lets a healthy snapshot body finish after the response-header deadline", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | null | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      signal = init?.signal;
+      return new Response(new ReadableStream({ start(controller) {
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(SNAPSHOT)));
+          controller.close();
+        }, 12_000);
+      } }));
+    }));
+    let finished = false;
+    const refresh = store.refresh().then(() => { finished = true; });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(finished).toBe(false);
+    expect(signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(7_000);
+    await refresh;
+    expect(store.pendingRequests).toHaveLength(1);
+    expect(signal?.aborted).toBe(false);
+  });
+
   it("immediately retries a failed recovery when the stream is no longer OPEN", async () => {
     vi.useFakeTimers();
     let rejectRecovery!: (error: Error) => void;
@@ -393,7 +452,11 @@ describe("dashboard live-state bootstrap", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === "/healthz") return Response.json(createHealthResponse({ startedAtMs: 1_000 }));
       stateReads++;
-      return new Promise<Response>((resolve) => { releaseState = resolve; });
+      // Headers arrive, but the body is slow. The headers deadline must not
+      // create overlapping reads while this transfer is still pending.
+      return { ok: true, json: () => new Promise((resolve) => {
+        releaseState = (response) => { void response.json().then(resolve); };
+      }) } as Response;
     }));
     const stop = store.start();
     try {

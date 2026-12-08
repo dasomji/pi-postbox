@@ -306,6 +306,11 @@ export class PostboxStore {
         this.applyStateSnapshot(next, sequence);
         return this.snapshot.status === "ready" ? this.snapshot.data : next;
       })
+      .catch((error: unknown) => {
+        // A newer authoritative snapshot also supersedes a failed/expired read.
+        if (sequence < this.appliedSnapshotSequence && this.snapshot.status === "ready") return this.snapshot.data;
+        throw error;
+      })
       .finally(() => {
         if (this.snapshotLoadPromise === tracked) this.snapshotLoadPromise = undefined;
       });

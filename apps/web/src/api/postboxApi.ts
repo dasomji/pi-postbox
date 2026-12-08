@@ -42,7 +42,22 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
 }
 
 export async function fetchSnapshot(signal?: AbortSignal): Promise<StateSnapshot> {
-  const response = await fetch("/api/state", { signal });
+  const timeoutAbort = new AbortController();
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutAbort.signal]) : timeoutAbort.signal;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  // Fetch resolves at response headers. Stop this deadline before reading the body:
+  // a large snapshot on a healthy slow link must not trigger reconnect flapping.
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => {
+      const error = new DOMException("State snapshot response timed out", "TimeoutError");
+      reject(error);
+      timeoutAbort.abort(error);
+    }, 4_000);
+  });
+  const response = await Promise.race([
+    fetch("/api/state", { signal: combinedSignal }),
+    deadline
+  ]).finally(() => clearTimeout(timeout));
   if (!response.ok) throw new Error(`State snapshot failed with ${response.status}`);
   return StateSnapshotSchema.parse(await response.json());
 }
