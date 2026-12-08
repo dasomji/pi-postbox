@@ -11,8 +11,8 @@ contracts. Contributors start with [development](https://github.com/dasomji/pi-p
 
 ## Current status
 
-The npm package is version 0.5.29; protocol compatibility is 0.1.12. The separately
-built Android app is 0.5.4 (build 16). Question Chat uses fresh question-only sessions
+The npm package is version 0.5.30; protocol compatibility is 0.1.12. The separately
+built Android app is 0.6.0 (build 17). Question Chat uses fresh question-only sessions
 and shared model/effort defaults; Questions support ordered sanitized image galleries,
 immutable history and accessible Web/Android viewers. Existing Pi sessions need a
 full restart after protocol/tool-schema changes. See [ADR 0004](https://github.com/dasomji/pi-postbox/blob/main/docs/adr/0004-fresh-question-chat-settings.md)

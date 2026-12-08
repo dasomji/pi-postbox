@@ -276,7 +276,7 @@ fun QuestionWorkflowScreen(
                                     title = "Questions waiting for you",
                                     subtitle = "All pending Postbox decisions, oldest first.",
                                     questions = state.pendingQuestions,
-                                    dismissEnabled = state.dismissingRequestId == null,
+                                    dismissEnabled = state.queueDismissAvailable,
                                     isSyncing = state.isSyncing,
                                     onSelectQuestion = onSelectQuestion,
                                     onDismissQuestion = onDismissQuestion,
@@ -290,7 +290,7 @@ fun QuestionWorkflowScreen(
                                         title = sessions.firstOrNull()?.projectName ?: "Project",
                                         subtitle = "Pending Postbox decisions for this project, oldest first.",
                                         questions = state.pendingQuestions.filter { it.sessionId in sessionIds },
-                                        dismissEnabled = state.dismissingRequestId == null,
+                                        dismissEnabled = state.queueDismissAvailable,
                                         isSyncing = state.isSyncing,
                                         onSelectQuestion = onSelectQuestion,
                                         onDismissQuestion = onDismissQuestion,
@@ -315,7 +315,7 @@ fun QuestionWorkflowScreen(
                                         SessionDetailView(
                                             session = session,
                                             questions = state.pendingQuestions.filter { it.sessionId == session.sessionId },
-                                            dismissEnabled = state.dismissingRequestId == null,
+                                            dismissEnabled = state.queueDismissAvailable,
                                             onSelectQuestion = onSelectQuestion,
                                             onDismissQuestion = onDismissQuestion,
                                             modifier = Modifier.weight(1f)
@@ -497,6 +497,19 @@ private fun ConnectionStatusDot(connectionState: QuestionConnectionState) {
 
 @Composable
 private fun ConnectionNotice(state: QuestionWorkflowState) {
+    if (!state.hasConnectionNotice) return
+    if (state.serverStatuses.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            state.serverStatuses.forEach { server ->
+                Text(
+                    text = "${server.label}: ${server.connection.name.lowercase().replace('_', ' ')}${server.detail?.let { " · $it" }.orEmpty()}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = connectionStatusColor(server.connection)
+                )
+            }
+        }
+        return
+    }
     if (state.connectionState == QuestionConnectionState.CONNECTED) return
     val connectionText = when (state.connectionState) {
         QuestionConnectionState.CONNECTING -> "Connecting"
@@ -506,7 +519,7 @@ private fun ConnectionNotice(state: QuestionWorkflowState) {
         QuestionConnectionState.CONNECTED -> ""
     }
     Text(
-        text = state.connectionMessage?.let { "$connectionText: $it" } ?: connectionText,
+        text = "$connectionText. Submit and Cancel are unavailable until the server reconnects. Your draft is kept.",
         style = MaterialTheme.typography.bodySmall,
         color = if (state.connectionState == QuestionConnectionState.ERROR) {
             PostalColors.dangerForeground
@@ -611,7 +624,7 @@ private fun NavigationSidebar(
                     SidebarProjectSection(
                         group = group,
                         navigationSelection = state.navigationSelection,
-                        dismissEnabled = state.dismissingRequestId == null,
+                        dismissEnabled = state.queueDismissAvailable,
                         onSelectProject = onSelectProject,
                         onSelectSession = onSelectSession,
                         onSelectQuestion = onSelectQuestion,
@@ -647,7 +660,7 @@ private fun NavigationSidebar(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "Edit server URL",
+                    text = if (state.serverStatuses.isEmpty()) "Edit server URL" else "Manage servers",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     color = PostalColors.subtle
@@ -1001,7 +1014,7 @@ private fun QuestionListItem(
             Spacer(modifier = Modifier.width(10.dp))
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = question.prompt,
+                    text = question.serverLabel?.let { "$it · ${question.prompt}" } ?: question.prompt,
                     fontSize = 14.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                     color = PostalColors.text,
@@ -1024,10 +1037,10 @@ private fun QuestionListItem(
             modifier = Modifier
                 .padding(start = 2.dp)
                 .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                .alpha(if (dismissEnabled) 1f else 0.5f)
+                .alpha(if (dismissEnabled && question.decisionAvailable) 1f else 0.5f)
                 .clip(CircleShape)
                 .clickable(
-                    enabled = dismissEnabled,
+                    enabled = dismissEnabled && question.decisionAvailable,
                     onClickLabel = "Dismiss question",
                     onClick = onDismiss
                 ),
@@ -1230,7 +1243,7 @@ private fun QuestionDetailCard(
                 .letterPaper()
         ) {
             Text(
-                text = question.prompt,
+                text = question.serverLabel?.let { "$it · ${question.prompt}" } ?: question.prompt,
                 fontFamily = PostalDisplayFontFamily,
                 fontWeight = FontWeight.Bold,
                 fontSize = 16.sp,
@@ -1362,6 +1375,10 @@ private fun QuestionDetailCard(
             )
         }
 
+        question.decisionUnavailableMessage?.let { message ->
+            Text(message,
+                style = MaterialTheme.typography.bodySmall, color = PostalColors.warningForeground)
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1374,7 +1391,7 @@ private fun QuestionDetailCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 PostalSubmitButton(
-                    enabled = actionsEnabled && question.canSubmit,
+                    enabled = actionsEnabled && question.connectionAvailable && question.canSubmit,
                     onClick = { onSubmitAnswer(question.note.nullIfBlank()) },
                     modifier = Modifier
                         .weight(1f)
@@ -1392,7 +1409,7 @@ private fun QuestionDetailCard(
             Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 SubtleTextButton(
                     text = "Cancel",
-                    enabled = actionsEnabled && question.availableActions.contains(QuestionAction.CANCEL),
+                    enabled = actionsEnabled && question.connectionAvailable && question.availableActions.contains(QuestionAction.CANCEL),
                     onClick = { onCancelQuestion(question.note.nullIfBlank()) }
                 )
             }

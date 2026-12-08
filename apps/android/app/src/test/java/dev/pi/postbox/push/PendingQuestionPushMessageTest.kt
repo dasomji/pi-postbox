@@ -2,7 +2,6 @@ package dev.pi.postbox.push
 
 import dev.pi.postbox.notification.NotificationTapTarget
 import dev.pi.postbox.protocol.GeneratedPostboxProtocolContract
-import dev.pi.postbox.protocol.ProtocolMismatchReason
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -46,21 +45,6 @@ class PendingQuestionPushMessageTest {
     }
 
     @Test
-    fun `foreign and missing push evidence is rejected without mapping question content`() {
-        val foreign = decodePostboxPushData(
-            mapOf("protocolVersion" to "0.0.1", "type" to "ask.created", "requestId" to "secret-request")
-        ) as PostboxPushDecision.IncompatibleProtocol
-        val missing = decodePostboxPushData(
-            mapOf("type" to "ask.created", "requestId" to "secret-request")
-        ) as PostboxPushDecision.IncompatibleProtocol
-
-        assertEquals(ProtocolMismatchReason.DIFFERENT_VERSION, foreign.mismatch.reason)
-        assertEquals(ProtocolMismatchReason.MISSING_VERSION, missing.mismatch.reason)
-        assertEquals("0.0.1", foreign.mismatch.receivedVersion)
-        org.junit.Assert.assertFalse(foreign.toString().contains("secret-request"))
-    }
-
-    @Test
     fun `ignores unknown message types`() {
         assertNull(
             pendingQuestionNotificationFromPushData(
@@ -75,18 +59,10 @@ class PendingQuestionPushMessageTest {
         assertNull(pendingQuestionNotificationFromPushData(mapOf("type" to "ask.created", "requestId" to "  ")))
     }
 
-    @Test
-    fun `maps ask resolved data payload to the requestId to dismiss`() {
-        assertEquals(
-            "ask-4",
-            resolvedQuestionRequestIdFromPushData(mapOf("type" to "ask.resolved", "requestId" to "ask-4"))
-        )
-    }
-
-    @Test
-    fun `resolved mapping ignores other message types and blank requestIds`() {
-        assertNull(resolvedQuestionRequestIdFromPushData(mapOf("type" to "ask.created", "requestId" to "ask-5")))
-        assertNull(resolvedQuestionRequestIdFromPushData(mapOf("type" to "ask.resolved")))
-        assertNull(resolvedQuestionRequestIdFromPushData(mapOf("type" to "ask.resolved", "requestId" to "  ")))
+    @Test fun `only known types with a nonblank request identity trigger source resolution`() {
+        org.junit.Assert.assertTrue(isQuestionPushHint(mapOf("type" to TYPE_ASK_CREATED, "requestId" to "id")))
+        org.junit.Assert.assertTrue(isQuestionPushHint(mapOf("type" to TYPE_ASK_RESOLVED, "requestId" to "id")))
+        org.junit.Assert.assertFalse(isQuestionPushHint(mapOf("type" to TYPE_ASK_RESOLVED, "requestId" to " ")))
+        org.junit.Assert.assertFalse(isQuestionPushHint(mapOf("type" to "future", "requestId" to "id")))
     }
 }

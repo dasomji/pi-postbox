@@ -56,26 +56,22 @@ class PrefetchedStateSnapshotCacheTest {
     }
 
     @Test
-    fun `resolved push removes the question from cached pending state idempotently`() {
-        val baseUrl = "http://coolify:32187"
-        PrefetchedStateSnapshotCache.store(
-            baseUrl,
-            questionWorkflowState(
-                requests = listOf(
-                    singlePendingQuestion(requestId = "ask-resolved"),
-                    singlePendingQuestion(requestId = "ask-still-pending")
-                )
-            ),
-            nowMillis = 1_000
-        )
+    fun `two server cache entries survive peer updates and removal`() {
+        val first = questionWorkflowState(listOf(singlePendingQuestion("same-id", prompt = "Mac")))
+        val second = questionWorkflowState(listOf(singlePendingQuestion("same-id", prompt = "Host")))
+        PrefetchedStateSnapshotCache.store("https://mac.example/", first, nowMillis = 1_000)
+        PrefetchedStateSnapshotCache.store("https://host.example/", second, nowMillis = 1_000)
+        assertSame(first, PrefetchedStateSnapshotCache.freshSnapshotFor("https://mac.example/", nowMillis = 2_000))
+        assertSame(second, PrefetchedStateSnapshotCache.freshSnapshotFor("https://host.example/", nowMillis = 2_000))
+        PrefetchedStateSnapshotCache.remove("https://mac.example/")
+        assertNull(PrefetchedStateSnapshotCache.freshSnapshotFor("https://mac.example/", nowMillis = 2_000))
+        assertSame(second, PrefetchedStateSnapshotCache.freshSnapshotFor("https://host.example/", nowMillis = 2_000))
+    }
 
-        assertEquals(
-            setOf("ask-still-pending"),
-            PrefetchedStateSnapshotCache.resolvePendingQuestion(baseUrl, "ask-resolved", nowMillis = 2_000)
-        )
-        assertEquals(
-            setOf("ask-still-pending"),
-            PrefetchedStateSnapshotCache.resolvePendingQuestion(baseUrl, "ask-resolved", nowMillis = 3_000)
-        )
+    @Test fun `fresh authoritative replacement removes resolved cached questions`() {
+        val url = "https://mac.example/"
+        PrefetchedStateSnapshotCache.store(url, questionWorkflowState(listOf(singlePendingQuestion("resolved"))), nowMillis = 1_000)
+        PrefetchedStateSnapshotCache.store(url, questionWorkflowState(emptyList()), nowMillis = 2_000)
+        assertEquals(emptyList<dev.pi.postbox.protocol.AskRequestSnapshot>(), PrefetchedStateSnapshotCache.freshSnapshotFor(url, nowMillis = 3_000)!!.requests)
     }
 }

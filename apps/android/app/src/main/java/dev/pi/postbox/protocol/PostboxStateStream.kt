@@ -41,7 +41,7 @@ class OkHttpPostboxStateStream(
     private val eventsUrl: HttpUrl = baseUrl.toPostboxBaseUrl().withPathSegments(listOf("api", "state", "events"))
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val mutableStates = MutableSharedFlow<PostboxStateStreamStatus>(
-        replay = 16,
+        replay = 1,
         extraBufferCapacity = 16
     )
     private val lifecycleLock = Any()

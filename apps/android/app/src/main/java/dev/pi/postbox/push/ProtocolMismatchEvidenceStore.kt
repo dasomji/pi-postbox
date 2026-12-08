@@ -1,42 +1,84 @@
 package dev.pi.postbox.push
 
 import android.content.Context
+import android.content.SharedPreferences
+import dev.pi.postbox.notification.opaqueNotificationKey
 import dev.pi.postbox.protocol.ProtocolMessageSource
 import dev.pi.postbox.protocol.ProtocolMismatch
 import dev.pi.postbox.protocol.ProtocolMismatchReason
+import dev.pi.postbox.server.ConfiguredServer
 import java.time.Instant
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
-class ProtocolMismatchEvidenceStore(context: Context) {
-    private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+@Serializable
+internal data class ServerMismatchEvidence(
+    val server: ConfiguredServer,
+    val supported: String,
+    val received: String?,
+    val source: String,
+    val reason: String,
+    val observedAt: String,
+    val notifiedFingerprint: String? = null,
+    val compatible: Boolean = false
+) {
+    val fingerprint get() = "$supported|$received|$reason"
+    fun mismatch() = ProtocolMismatch(supported, received, ProtocolMessageSource.valueOf(source),
+        Instant.parse(observedAt), ProtocolMismatchReason.valueOf(reason))
+}
 
-    fun save(mismatch: ProtocolMismatch) {
-        preferences.edit()
-            .putString(KEY_SUPPORTED, mismatch.supportedVersion)
-            .putString(KEY_RECEIVED, mismatch.receivedVersion)
-            .putString(KEY_SOURCE, mismatch.source.name)
-            .putString(KEY_REASON, mismatch.reason.name)
-            .putString(KEY_OBSERVED_AT, mismatch.observedAt.toString())
-            .apply()
+/** Contains compatibility metadata only. Never Question or Question Chat content. */
+internal class ProtocolMismatchEvidenceStore(private val preferences: SharedPreferences) {
+    constructor(context: Context) : this(context.getSharedPreferences("postbox_server_protocol_mismatch", Context.MODE_PRIVATE))
+
+    fun save(server: ConfiguredServer, mismatch: ProtocolMismatch) = synchronized(lock) {
+        val key = opaqueNotificationKey(server.id)
+        val previous = load(key)
+        if (previous != null && !previous.compatible && previous.server == server && previous.supported == mismatch.supportedVersion &&
+            previous.received == mismatch.receivedVersion && previous.source == mismatch.source.name && previous.reason == mismatch.reason.name) return@synchronized
+        val evidence = ServerMismatchEvidence(server, mismatch.supportedVersion, mismatch.receivedVersion,
+            mismatch.source.name, mismatch.reason.name, mismatch.observedAt.toString(), previous?.notifiedFingerprint)
+        runCatching { preferences.edit().putString(key, Json.encodeToString(ServerMismatchEvidence.serializer(), evidence)).commit() }
+        Unit
     }
-
-    fun load(): ProtocolMismatch? {
-        val supported = preferences.getString(KEY_SUPPORTED, null) ?: return null
-        val source = runCatching { ProtocolMessageSource.valueOf(preferences.getString(KEY_SOURCE, null).orEmpty()) }.getOrNull() ?: return null
-        val reason = runCatching { ProtocolMismatchReason.valueOf(preferences.getString(KEY_REASON, null).orEmpty()) }.getOrNull() ?: return null
-        val observedAt = runCatching { Instant.parse(preferences.getString(KEY_OBSERVED_AT, null)) }.getOrNull() ?: return null
-        return ProtocolMismatch(supported, preferences.getString(KEY_RECEIVED, null), source, observedAt, reason)
+    fun load(key: String): ServerMismatchEvidence? = synchronized(lock) {
+        runCatching {
+            preferences.getString(key, null)?.let { Json.decodeFromString(ServerMismatchEvidence.serializer(), it).also { evidence -> evidence.mismatch() } }
+        }.getOrNull()
     }
-
-    fun clear() {
-        preferences.edit().clear().apply()
+    fun shouldNotify(serverId: String): Boolean = load(opaqueNotificationKey(serverId))?.let {
+        !it.compatible && it.fingerprint != it.notifiedFingerprint
+    } ?: false
+    fun markNotified(serverId: String) = synchronized(lock) {
+        val key = opaqueNotificationKey(serverId)
+        load(key)?.let { evidence ->
+            runCatching { preferences.edit().putString(key, Json.encodeToString(ServerMismatchEvidence.serializer(),
+                evidence.copy(notifiedFingerprint = evidence.fingerprint))).commit() }
+        }
+        Unit
     }
-
-    private companion object {
-        const val PREFERENCES_NAME = "postbox_protocol_mismatch"
-        const val KEY_SUPPORTED = "supported"
-        const val KEY_RECEIVED = "received"
-        const val KEY_SOURCE = "source"
-        const val KEY_REASON = "reason"
-        const val KEY_OBSERVED_AT = "observed_at"
+    fun markCompatible(serverId: String) = synchronized(lock) {
+        val key = opaqueNotificationKey(serverId)
+        load(key)?.takeIf { !it.compatible }?.let { evidence ->
+            runCatching { preferences.edit().putString(key, Json.encodeToString(ServerMismatchEvidence.serializer(),
+                evidence.copy(notifiedFingerprint = null, compatible = true))).commit() }
+        }
+        Unit
     }
+    fun prune(configuredKeys: Set<String>) = synchronized(lock) {
+        runCatching {
+            val orphans = preferences.all.keys.filterNot { it in configuredKeys }
+            if (orphans.isNotEmpty()) {
+                val editor = preferences.edit()
+                orphans.forEach(editor::remove)
+                editor.commit()
+            }
+        }
+        Unit
+    }
+    fun remove(serverId: String) = synchronized(lock) {
+        runCatching { preferences.edit().remove(opaqueNotificationKey(serverId)).commit() }
+        Unit
+    }
+    private companion object { val lock = Any() }
 }

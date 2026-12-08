@@ -3,7 +3,7 @@
 Start with the [install guide](../../apps/android/README.md) and
 [verification contract](verify.md). The app is independent of npm release identity:
 read `versionName`/`versionCode` in `app/build.gradle.kts` and the protocol package
-before reporting compatibility. Currently those are Android **0.5.4 (16)** and
+before reporting compatibility. Currently those are Android **0.6.0 (17)** and
 protocol **0.1.12**. A root npm patch does not automatically bump the APK.
 
 ## Generated boundary and temporary Chat state
@@ -11,6 +11,13 @@ protocol **0.1.12**. A root npm patch does not automatically bump the APK.
 Treat `packages/protocol` schemas/fixtures as the wire source of truth. Run the
 root generator/check; never hand-edit the generated Android contract. The app
 checks health before state/actions/Chat/push/media and refuses incompatible endpoints.
+Android keeps a verified server list and a unified inbox. The normalized URL is the
+stable server identity; Question, session and project navigation keys are qualified
+by that identity. Each server owns its own workflow, SSE stream and Chat owner.
+Offline/incompatible endpoints cannot block compatible peers. Answer drafts retain
+the existing URL + request ID encrypted keys. FCM payloads lack a server ID: resolve
+push hints against each server's fresh state, never infer source from a request ID.
+Notifications and prefetch caches must preserve peers when reconciling one server.
 An emulator uses `10.0.2.2` for the host; a real device needs its reachable Tailnet
 HTTPS URL. Loopback health is not proof of phone reachability.
 

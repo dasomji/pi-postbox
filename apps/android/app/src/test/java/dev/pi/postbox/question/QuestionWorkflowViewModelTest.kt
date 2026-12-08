@@ -1586,6 +1586,36 @@ class QuestionWorkflowViewModelTest {
     }
 
     @Test
+    fun offlineBlocksDecisionsKeepsEditableDraftAndFreshReconnectReenables() = runTest {
+        val client = RecordingPostboxProtocolClient(questionWorkflowState())
+        val stream = FakePostboxStateStream()
+        val model = QuestionWorkflowViewModel(VERIFIED_BASE_URL, client, stream, backgroundScope)
+        model.start()
+        stream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        model.selectQuestion("ask-multi")
+        model.toggleOption("disconnected")
+        assertTrue(model.state.visibleQuestion!!.canSubmit)
+        stream.emit(PostboxStateStreamStatus.Disconnected("network down", null))
+        model.updateNote("Editable offline")
+        model.submitAnswer()
+        model.cancelQuestion()
+        model.dismissQuestion("ask-multi")
+        assertFalse(model.state.visibleQuestion!!.canSubmit)
+        assertFalse(model.state.visibleQuestion!!.connectionAvailable)
+        assertTrue(client.answers.isEmpty())
+        assertTrue(client.cancellations.isEmpty())
+        assertNull(model.state.visibleQuestion!!.terminalState)
+        assertNull(model.state.terminalMessage)
+        stream.emit(PostboxStateStreamStatus.Connecting)
+        assertFalse(model.state.visibleQuestion!!.canSubmit)
+        stream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        assertTrue(model.state.visibleQuestion!!.canSubmit)
+        assertEquals("Editable offline", model.state.visibleQuestion!!.note)
+        assertEquals(listOf("disconnected"), model.state.visibleQuestion!!.selectedValues)
+        assertNull(model.state.visibleQuestion!!.terminalState)
+    }
+
+    @Test
     fun protocolMismatchIsTerminalAndIgnoresLaterStreamSnapshots() = runTest {
         val client = RecordingPostboxProtocolClient(questionWorkflowState())
         val stream = FakePostboxStateStream()

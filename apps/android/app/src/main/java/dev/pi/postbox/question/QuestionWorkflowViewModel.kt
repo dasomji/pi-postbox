@@ -55,6 +55,8 @@ class QuestionWorkflowViewModel(
     private val onPendingQuestionNotifications: (List<PendingQuestionNotification>) -> Unit = {},
     private val onPendingRequestIdsObserved: (Set<String>) -> Unit = {},
     private val onProtocolMismatch: (ProtocolMismatch) -> Unit = {},
+    private val recoverProtocolMismatch: Boolean = false,
+    private val onAnswerSubmitted: (String) -> Unit = {},
     private val prefetchedSnapshotProvider: (String) -> StateSnapshot? = { PrefetchedStateSnapshotCache.freshSnapshotFor(it) },
     private val questionChatOwner: QuestionChatOwner = QuestionChatOwner(
         httpClient = OkHttpQuestionChatHttpClient(baseUrl),
@@ -63,17 +65,26 @@ class QuestionWorkflowViewModel(
         onProtocolMismatch = onProtocolMismatch
     )
 ) {
-    var state: QuestionWorkflowState by mutableStateOf(
+    private var workflowState: QuestionWorkflowState by mutableStateOf(
         QuestionWorkflowState(
             baseUrl = baseUrl,
             notificationStatusMessage = initialNotificationPermissionState.toAvailability().statusMessage
         )
     )
-        private set
+
+    var state: QuestionWorkflowState
+        get() = workflowState
+        private set(value) {
+            workflowState = value.copy(visibleQuestion = value.visibleQuestion?.copy(
+                connectionAvailable = value.connectionState == QuestionConnectionState.CONNECTED
+            )?.withSubmitState())
+        }
 
     private var latestSnapshot: StateSnapshot? = null
     private var streamJob: Job? = null
+    private var navigationRevision = 0L
     private var started = false
+    private var questionChatForeground = false
     private val questionChatShell = QuestionChatWorkspaceShell()
     private var questionChatActivationRequested = false
     private var hasAuthoritativeSnapshot = false
@@ -87,19 +98,22 @@ class QuestionWorkflowViewModel(
     private val draftSaveJobs = mutableMapOf<QuestionDraftKey, Job>()
     private val draftReconcileJobs = mutableMapOf<String, Job>()
 
+    private val questionChatObservationJob: Job
+
     init {
-        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        questionChatObservationJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
             questionChatOwner.state.collect {
                 updateQuestionChatState()
             }
         }
     }
 
-    fun start() {
-        if (started || state.protocolMismatch != null) return
+    fun start(questionChatForeground: Boolean = true) {
+        if (started || (!recoverProtocolMismatch && state.protocolMismatch != null)) return
         started = true
         observationActive = true
-        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(true))
+        this.questionChatForeground = questionChatForeground
+        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(questionChatForeground))
         state = state.copy(isSyncing = true)
 
         // A push handler may have fetched fresh state moments ago; render it immediately so an
@@ -148,10 +162,16 @@ class QuestionWorkflowViewModel(
     }
 
     fun showQueue() {
+        navigationRevision++
         state = state.copy(
             navigationSelection = QuestionNavigationSelection.Queue,
             terminalMessage = null
         )
+    }
+
+    fun setQuestionChatForeground(foreground: Boolean) {
+        questionChatForeground = foreground
+        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(foreground))
     }
 
     fun startQuestionChat() {
@@ -218,7 +238,13 @@ class QuestionWorkflowViewModel(
     }
 
     fun refreshQuestions() {
-        if (state.protocolMismatch != null) return
+        if (state.protocolMismatch != null) {
+            if (recoverProtocolMismatch) {
+                if (!started) start(questionChatForeground)
+                else { stateStream.close(); stateStream.start() }
+            }
+            return
+        }
         if (state.isRefreshing) return
         state = state.copy(
             isRefreshing = true,
@@ -235,6 +261,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun selectProject(projectId: String) {
+        navigationRevision++
         if (state.sessions.none { it.projectId == projectId }) return
         state = state.copy(
             navigationSelection = QuestionNavigationSelection.Project(projectId),
@@ -243,6 +270,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun selectSession(sessionId: String) {
+        navigationRevision++
         if (state.sessions.none { it.sessionId == sessionId }) return
         state = state.copy(
             navigationSelection = QuestionNavigationSelection.Session(sessionId),
@@ -251,6 +279,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun selectQuestion(requestId: String) {
+        navigationRevision++
         val snapshot = latestSnapshot ?: return
         val request = snapshot.requests.firstOrNull { it.requestId == requestId } ?: return
         val key = QuestionDraftKey(state.baseUrl, requestId)
@@ -394,10 +423,12 @@ class QuestionWorkflowViewModel(
         }
     }
 
-    fun submitAnswer(note: String? = null) {
+    fun submitAnswer(note: String? = null, onAccepted: (String) -> Unit = onAnswerSubmitted) {
+        if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         val visible = state.visibleQuestion ?: return
         if (visible.isSubmitting || !visible.canSubmit) return
+        val submittedNavigationRevision = navigationRevision
 
         state = state.copy(
             visibleQuestion = visible.copy(isSubmitting = true, submissionError = null).withSubmitState()
@@ -413,10 +444,13 @@ class QuestionWorkflowViewModel(
                     )
                 )
                 deleteDraft(visible.requestId)
-                refreshState(
-                    previousVisible = visible.copy(draftPersistenceError = null),
-                    preferFirstPending = true
-                )
+                val navigationUnchanged = submittedNavigationRevision == navigationRevision
+                if (navigationUnchanged) {
+                    refreshState(previousVisible = visible.copy(draftPersistenceError = null), preferFirstPending = true)
+                } else {
+                    refreshState(previousVisible = state.visibleQuestion)
+                }
+                if (submittedNavigationRevision == navigationRevision) onAccepted(visible.requestId)
             } catch (exception: PostboxProtocolMismatchException) {
                 hardBlockForMismatch(exception.mismatch)
             } catch (_: PostboxStaleRevisionException) {
@@ -451,6 +485,7 @@ class QuestionWorkflowViewModel(
      * requiring it to be the visible question first.
      */
     fun dismissQuestion(requestId: String) {
+        if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         if (state.dismissingRequestId != null) return
         state = state.copy(dismissingRequestId = requestId, dismissError = null)
@@ -481,6 +516,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun cancelQuestion(note: String? = null) {
+        if (state.connectionState != QuestionConnectionState.CONNECTED) return
         if (state.protocolMismatch != null) return
         val visible = state.visibleQuestion ?: return
         if (visible.isSubmitting || !visible.availableActions.contains(QuestionAction.CANCEL)) return
@@ -523,6 +559,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun close() {
+        state = state.copy(connectionState = QuestionConnectionState.DISCONNECTED)
         observationActive = false
         questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
         streamJob?.cancel()
@@ -532,6 +569,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun dispose() {
+        questionChatObservationJob.cancel()
         close()
         questionChatOwner.close()
     }
@@ -543,17 +581,19 @@ class QuestionWorkflowViewModel(
         terminalState: QuestionTerminalState? = null,
         terminalMessage: QuestionTerminalMessage? = null
     ) {
+        val refreshNavigationRevision = navigationRevision
         state = state.copy(isLoading = latestSnapshot == null, errorMessage = null)
         try {
             val snapshot = protocolClient.fetchState()
             hasAuthoritativeSnapshot = true
+            val navigationUnchanged = navigationRevision == refreshNavigationRevision
             applySnapshot(
                 snapshot = snapshot,
-                previousVisible = previousVisible,
-                preferFirstPending = preferFirstPending,
-                forceVisibleRequestId = forceVisibleRequestId,
-                forcedTerminalState = terminalState,
-                terminalMessage = terminalMessage,
+                previousVisible = if (navigationUnchanged) previousVisible else state.visibleQuestion,
+                preferFirstPending = preferFirstPending && navigationUnchanged,
+                forceVisibleRequestId = forceVisibleRequestId.takeIf { navigationUnchanged },
+                forcedTerminalState = terminalState.takeIf { navigationUnchanged },
+                terminalMessage = if (navigationUnchanged) terminalMessage else state.terminalMessage,
                 connectionState = QuestionConnectionState.CONNECTED,
                 connectionMessage = null
             )
@@ -587,6 +627,10 @@ class QuestionWorkflowViewModel(
                 )
             }
             is PostboxStateStreamStatus.Connected -> {
+                if (recoverProtocolMismatch && state.protocolMismatch != null) {
+                    state = state.copy(protocolMismatch = null)
+                    questionChatOwner.dispatch(QuestionChatIntent.SetForeground(questionChatForeground))
+                }
                 hasAuthoritativeSnapshot = true
                 applySnapshot(
                     snapshot = status.latestState,
@@ -596,34 +640,10 @@ class QuestionWorkflowViewModel(
                 )
             }
             is PostboxStateStreamStatus.Reconnecting -> {
-                status.latestState?.let { snapshot ->
-                    applySnapshot(
-                        snapshot = snapshot,
-                        previousVisible = state.visibleQuestion,
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                } ?: run {
-                    state = state.copy(
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                }
+                state = state.copy(connectionState = QuestionConnectionState.DISCONNECTED, connectionMessage = status.reason)
             }
             is PostboxStateStreamStatus.Disconnected -> {
-                status.latestState?.let { snapshot ->
-                    applySnapshot(
-                        snapshot = snapshot,
-                        previousVisible = state.visibleQuestion,
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                } ?: run {
-                    state = state.copy(
-                        connectionState = QuestionConnectionState.DISCONNECTED,
-                        connectionMessage = status.reason
-                    )
-                }
+                state = state.copy(connectionState = QuestionConnectionState.DISCONNECTED, connectionMessage = status.reason)
             }
             is PostboxStateStreamStatus.IncompatibleProtocol -> {
                 hardBlockForMismatch(status.mismatch)
@@ -632,16 +652,20 @@ class QuestionWorkflowViewModel(
     }
 
     private fun hardBlockForMismatch(mismatch: ProtocolMismatch) {
-        if (state.protocolMismatch != null) return
-        observationActive = false
-        started = false
-        streamJob?.cancel()
-        streamJob = null
-        stateStream.close()
-        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
-        questionChatOwner.bind(null)
-        questionChatShell.bind(null)
-        questionChatActivationRequested = false
+        val alreadyBlocked = state.protocolMismatch != null
+        if (!alreadyBlocked && !recoverProtocolMismatch) {
+            observationActive = false
+            started = false
+            streamJob?.cancel()
+            streamJob = null
+            stateStream.close()
+        }
+        if (!alreadyBlocked) {
+            questionChatOwner.dispatch(QuestionChatIntent.SetForeground(false))
+            questionChatOwner.bind(null)
+            questionChatShell.bind(null)
+            questionChatActivationRequested = false
+        }
         state = state.copy(
             isLoading = false,
             isRefreshing = false,
@@ -992,8 +1016,14 @@ data class QuestionWorkflowState(
     val notificationStatusMessage: String? = null,
     val dismissingRequestId: String? = null,
     val dismissError: String? = null,
-    val protocolMismatch: ProtocolMismatch? = null
-)
+    val protocolMismatch: ProtocolMismatch? = null,
+    val serverStatuses: List<dev.pi.postbox.server.ServerConnectionStatus> = emptyList()
+) {
+    val hasConnectionNotice: Boolean get() = if (serverStatuses.isEmpty()) connectionState != QuestionConnectionState.CONNECTED
+        else serverStatuses.any { it.connection != QuestionConnectionState.CONNECTED }
+    val queueDismissAvailable: Boolean get() = dismissingRequestId == null &&
+        (serverStatuses.isNotEmpty() || connectionState == QuestionConnectionState.CONNECTED)
+}
 
 data class QuestionChatWorkflowUiState(
     val key: QuestionChatBindingKey,
@@ -1062,7 +1092,9 @@ data class QuestionListItemUiState(
     val mode: QuestionMode,
     val createdAt: String,
     val expiresAt: String?,
-    val repositoryId: String? = null
+    val repositoryId: String? = null,
+    val serverLabel: String? = null,
+    val decisionAvailable: Boolean = true
 )
 
 data class QuestionDetailUiState(
@@ -1077,13 +1109,18 @@ data class QuestionDetailUiState(
     val forkReference: dev.pi.postbox.protocol.ForkReference?,
     val selectedValues: List<String> = emptyList(),
     val note: String = "",
+    val serverLabel: String? = null,
+    val connectionAvailable: Boolean = true,
     val canSubmit: Boolean = false,
     val isSubmitting: Boolean = false,
     val submissionError: String? = null,
     val draftPersistenceError: String? = null,
     val terminalState: QuestionTerminalState? = null,
     val availableActions: List<QuestionAction> = emptyList()
-)
+) {
+    val decisionUnavailableMessage: String? get() = if (!connectionAvailable && terminalState == null)
+        "This server is offline. Submit and Cancel are unavailable; your draft is kept." else null
+}
 
 data class QuestionOptionUiState(
     val value: String,
@@ -1197,7 +1234,7 @@ private fun QuestionAnswerDraft.sanitizeBounds(): QuestionAnswerDraft = copy(
 )
 
 private fun QuestionDetailUiState.withSubmitState(): QuestionDetailUiState {
-    val canSubmit = terminalState == null &&
+    val canSubmit = connectionAvailable && terminalState == null &&
         availableActions.contains(QuestionAction.SUBMIT) &&
         !isSubmitting &&
         selectedValues.isNotEmpty() &&
