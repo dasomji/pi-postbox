@@ -43,7 +43,30 @@ never reset shared Serve mappings. [Deployment](../deployment.md) explains expos
 ## Build and process identity
 
 The built CLI serves `packages/server/dist/public`, a build-time copy of
-`apps/web/dist`. A server restart alone does not incorporate web source edits;
+`apps/web/dist`. At startup it copies the selected static UI to a private directory
+under `<profile-state-dir>/ui-snapshots/<pid>-<process-start>-<random>` and verifies
+every copied file against the hashes captured for its
+`buildId`. It serves only that snapshot until shutdown; rebuilding/replacing the
+checkout output cannot change an older process's UI. A changed startup copy fails
+before listening, as does a changing source manifest or an index missing its Vite
+chunks. Startup index validation is capped at 1 MiB to bound memory use.
+Profile state survives OS temporary-file cleaners. Copying to disk keeps
+memory bounded and retains file streaming and cache headers; source mtimes are
+preserved so ETags and Last-Modified stay stable over unchanged assets across
+restarts. `index.html` revalidates with `no-cache`. Normal shutdown and a synchronous
+process-exit backstop remove snapshots. SIGKILL, power loss or filesystem failures
+can leave orphans; startup sweeps older snapshots whose owners are dead, recognizes
+its own reused PID by process start time, and conservatively preserves other live
+owners. Embedders using an in-memory database must supply an isolated
+`profileStateDir` when serving built assets; otherwise it defaults beside SQLite.
+Explicit `--ui-dist-dir` / `PI_POSTBOX_UI_DIST_DIR` selections use the same snapshot
+and contribute their content to the build identity. A root symlink must resolve to
+a directory; nested symlinks and special files are refused. `status` inspects the
+running server without capturing local UI output.
+Database images remain separate and are never copied. Vite still serves source HMR
+on its separate port.
+
+A server restart alone does not incorporate web source edits;
 run `npm run build`, restart the checkout process and refresh the browser.
 Vite provides source HMR, but backend/extension/protocol changes still need their
 build/restart steps. `npm run typecheck` is `tsc -b` and writes build output.

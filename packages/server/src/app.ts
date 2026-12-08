@@ -16,8 +16,7 @@ import {
   type ServerProfileIdentity
 } from "./protocol.js";
 import Fastify, { type FastifyInstance, type FastifyServerOptions } from "fastify";
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openPostboxDatabase } from "./db/database.js";
 import { registerAdminRoutes } from "./routes/adminRoutes.js";
@@ -42,6 +41,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { ImageStore } from "./services/imageStore.js";
 import { registerImageRoutes } from "./routes/imageRoutes.js";
+import { readUiAssetManifest, snapshotUiAssets, type UiAssetManifest, type UiAssetSnapshot } from "./staticAssets.js";
 
 export interface CreatePostboxAppOptions {
   loadChatModels?: typeof import("./services/modelCatalog.js").loadAvailableChatModels;
@@ -52,6 +52,8 @@ export interface CreatePostboxAppOptions {
   buildId?: string;
   profile?: ServerProfileIdentity;
   uiDistDir?: string;
+  uiAssets?: UiAssetManifest;
+  profileStateDir?: string;
   databasePath?: string;
   staleAfterMs?: number;
   offlineAfterMs?: number;
@@ -104,10 +106,23 @@ function defaultDatabasePath(): string {
 }
 
 export async function createPostboxApp(options: CreatePostboxAppOptions = {}): Promise<FastifyInstance> {
+  const profileStateDir = options.profileStateDir ?? (options.databasePath === ":memory:"
+    ? undefined : dirname(resolve(options.databasePath ?? defaultDatabasePath())));
+  const uiSnapshot = await snapshotUiAssets(options.uiAssets ?? readUiAssetManifest(options.uiDistDir ?? defaultUiDistDir()), profileStateDir);
+  try {
+    return await createAppWithSnapshot(options, uiSnapshot);
+  } catch (error) {
+    await uiSnapshot?.dispose();
+    throw error;
+  }
+}
+
+async function createAppWithSnapshot(options: CreatePostboxAppOptions, uiSnapshot: UiAssetSnapshot | undefined): Promise<FastifyInstance> {
   const app = Fastify({
     logger: options.logger ?? false,
     bodyLimit: options.bodyLimitBytes ?? 2 * 1024 * 1024
   });
+  app.addHook("onClose", async () => { await uiSnapshot?.dispose(); });
   await app.register(fastifyCompress, {
     threshold: options.compressionThresholdBytes ?? 1024,
     encodings: ["br", "gzip"],
@@ -325,14 +340,15 @@ export async function createPostboxApp(options: CreatePostboxAppOptions = {}): P
     return HealthResponseSchema.parse({ ...response, mediaInstanceId: imageStore.instanceId });
   });
 
-  const uiDistDir = resolve(options.uiDistDir ?? defaultUiDistDir());
-  const uiIndexPath = join(uiDistDir, "index.html");
-
-  if (existsSync(uiIndexPath)) {
+  if (uiSnapshot) {
     await app.register(fastifyStatic, {
-      root: uiDistDir,
+      root: uiSnapshot.root,
       prefix: "/",
-      index: "index.html"
+      index: "index.html",
+      cacheControl: false,
+      setHeaders: (response, path) => {
+        response.setHeader("Cache-Control", basename(path) === "index.html" ? "no-cache" : "public, max-age=0");
+      }
     });
 
     app.setNotFoundHandler((request, reply) => {

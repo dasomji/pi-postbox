@@ -12,9 +12,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createPostboxApp } from "../src/app.js";
 
 const apps: Array<{ close: () => Promise<void> }> = [];
+const tempDirs: string[] = [];
 
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
+  await Promise.all(tempDirs.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
 describe("Pi Postbox server bootstrap", () => {
@@ -142,11 +144,13 @@ describe("Pi Postbox server bootstrap", () => {
 
   it("serves the built UI shell from a static dist directory", async () => {
     const uiDistDir = await mkdtemp(join(tmpdir(), "pi-postbox-ui-"));
+    const profileStateDir = await mkdtemp(join(tmpdir(), "pi-postbox-ui-state-"));
+    tempDirs.push(uiDistDir, profileStateDir);
     await writeFile(
       join(uiDistDir, "index.html"),
       '<!doctype html><html><head><title>Pi Postbox</title></head><body><div id="root">Pi Postbox UI shell</div></body></html>'
     );
-    const app = await createPostboxApp({ uiDistDir, databasePath: ":memory:" });
+    const app = await createPostboxApp({ uiDistDir, profileStateDir, databasePath: ":memory:" });
     apps.push(app);
 
     const response = await app.inject({ method: "GET", url: "/", headers: { accept: "text/html" } });
@@ -158,10 +162,12 @@ describe("Pi Postbox server bootstrap", () => {
 
   it("accepts a relative UI dist directory like the CLI default", async () => {
     const relativeUiDistDir = "tmp/pi-postbox-relative-ui-test";
+    const profileStateDir = await mkdtemp(join(tmpdir(), "pi-postbox-ui-state-"));
+    tempDirs.push(relativeUiDistDir, profileStateDir);
     await rm(relativeUiDistDir, { recursive: true, force: true });
     await mkdir(relativeUiDistDir, { recursive: true });
     await writeFile(join(relativeUiDistDir, "index.html"), "<html><body>Relative Pi Postbox shell</body></html>");
-    const app = await createPostboxApp({ uiDistDir: relativeUiDistDir, databasePath: ":memory:" });
+    const app = await createPostboxApp({ uiDistDir: relativeUiDistDir, profileStateDir, databasePath: ":memory:" });
     apps.push(app);
 
     const response = await app.inject({ method: "GET", url: "/", headers: { accept: "text/html" } });

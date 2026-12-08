@@ -1,18 +1,20 @@
 // postbox:reads-repository
 import { readFileSync } from "node:fs";
 import { PROTOCOL_VERSION, ServerProfileMetadataRecordSchema } from "@pi-postbox/protocol";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPostboxApp } from "../src/app.js";
+import * as appModule from "../src/app.js";
 import {
   DEFAULT_POSTBOX_PORT,
   collectPostboxServerStatus,
   createCliPostboxApp,
   listenOnConfiguredPort,
+  main,
   parseCliOptions
 } from "../src/cli.js";
 
@@ -28,6 +30,49 @@ afterEach(async () => {
 });
 
 describe("pi-postbox-server profile CLI", () => {
+  it("status skips UI capture even for invalid roots, dangling roots and nested links", async () => {
+    const root = await mkdtemp(join(tmpdir(), "postbox-status-ui-"));
+    tempDirs.push(root);
+    const file = join(root, "file");
+    const dangling = join(root, "dangling");
+    const nested = join(root, "nested");
+    await writeFile(file, "not a directory");
+    await symlink(join(root, "missing"), dangling);
+    await mkdir(nested);
+    await symlink(file, join(nested, "link"));
+    for (const [path, message] of [[file, "UI asset root must be a directory"], [dangling, "Cannot capture UI assets"], [nested, "UI assets must be regular files or directories"]]) {
+      expect(parseCliOptions(["status", `--ui-dist-dir=${path}`, `--profile-state-dir=${root}`], {})).toMatchObject({ command: "status", uiAssets: undefined, buildId: "" });
+      expect(() => parseCliOptions([`--ui-dist-dir=${path}`, `--profile-state-dir=${root}`], {})).toThrow(message);
+    }
+  });
+
+  it("closes the app, removes its snapshot and unregisters signals when startup fails after bootstrap", async () => {
+    const root = await mkdtemp(join(tmpdir(), "postbox-startup-failure-"));
+    tempDirs.push(root);
+    const ui = join(root, "ui");
+    const state = join(root, "state");
+    await mkdir(ui);
+    await writeFile(join(ui, "index.html"), "<html>fixture UI</html>");
+    const signals = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+    const original = appModule.createPostboxApp;
+    let closed = false;
+    const factory = vi.spyOn(appModule, "createPostboxApp").mockImplementation(async (options) => {
+      const app = await original(options);
+      apps.push(app);
+      app.addHook("onClose", async () => { closed = true; });
+      vi.spyOn(app, "listen").mockRejectedValue(new Error("fixture listen failure"));
+      return app;
+    });
+    try {
+      await expect(main(["--profile=development:0123456789abcdef", "--port=0", "--no-tailscale",
+        `--profile-state-dir=${state}`, `--database=${join(state, "postbox.sqlite")}`, `--ui-dist-dir=${ui}`
+      ], {})).rejects.toThrow("fixture listen failure");
+      expect(closed).toBe(true);
+      expect(await readdir(join(state, "ui-snapshots"))).toEqual([]);
+      expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(signals);
+    } finally { factory.mockRestore(); }
+  });
+
   it("uses stable production defaults with package and content-specific runtime identity", () => {
     expect(parseCliOptions([], {})).toMatchObject({
       command: "serve",
