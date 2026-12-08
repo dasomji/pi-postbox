@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- reads only files created in its temporary directory.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
