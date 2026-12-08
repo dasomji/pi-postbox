@@ -6,6 +6,7 @@ enum class QuestionChatWorkspaceTab {
 }
 
 const val SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS = 10_000L
+const val SUGGESTED_OPTION_READY_TIMEOUT_MILLIS = 3_000L
 
 enum class SuggestedOptionReviewPhase { WAITING, READY, TIMED_OUT }
 
@@ -54,20 +55,24 @@ class QuestionChatWorkspaceShell {
         state = state.copy(
             tabsVisible = true,
             selectedTab = QuestionChatWorkspaceTab.CHAT,
-            runtimeReady = true
+            runtimeReady = true,
+            suggestedOptionReview = null
         )
     }
 
     fun selectTab(tab: QuestionChatWorkspaceTab) {
         if (!state.tabsVisible) return
-        state = state.copy(selectedTab = tab)
+        state = state.copy(
+            selectedTab = tab,
+            suggestedOptionReview = state.suggestedOptionReview.takeUnless { tab == QuestionChatWorkspaceTab.CHAT }
+        )
     }
 
-    fun reviewSuggestedOption(optionValue: String, nowMillis: Long = 0L, retry: Boolean = false) {
+    fun reviewSuggestedOption(optionValue: String, nowMillis: Long, retry: Boolean = false) {
         val key = state.key ?: return
         val current = state.suggestedOptionReview
         // Repeated taps do not extend the deadline or queue multiple focus effects.
-        if (!retry && current?.optionValue == optionValue) {
+        if (!retry && current?.optionValue == optionValue && current.phase != SuggestedOptionReviewPhase.TIMED_OUT) {
             state = state.copy(selectedTab = QuestionChatWorkspaceTab.QUESTION)
             return
         }
@@ -85,9 +90,13 @@ class QuestionChatWorkspaceShell {
     fun reconcileSuggestedOption(optionValues: List<String>, nowMillis: Long) {
         val review = state.suggestedOptionReview ?: return
         if (review.phase != SuggestedOptionReviewPhase.WAITING) {
-            // A removed ready option must never receive focus from a stale composition.
-            if (review.phase == SuggestedOptionReviewPhase.READY && review.optionValue !in optionValues) {
-                state = state.copy(suggestedOptionReview = null)
+            if (review.phase == SuggestedOptionReviewPhase.READY) {
+                state = state.copy(suggestedOptionReview = when {
+                    // Removal cancels outright; unclaimed focus intent otherwise has its own short bound.
+                    review.optionValue !in optionValues -> null
+                    nowMillis >= review.expiresAtElapsedMillis -> review.copy(phase = SuggestedOptionReviewPhase.TIMED_OUT)
+                    else -> review
+                })
             }
             return
         }
@@ -96,16 +105,24 @@ class QuestionChatWorkspaceShell {
             review.optionValue in optionValues -> SuggestedOptionReviewPhase.READY
             else -> return
         }
-        state = state.copy(suggestedOptionReview = review.copy(phase = phase))
+        state = state.copy(suggestedOptionReview = review.copy(
+            phase = phase,
+            expiresAtElapsedMillis = if (phase == SuggestedOptionReviewPhase.READY)
+                nowMillis + SUGGESTED_OPTION_READY_TIMEOUT_MILLIS else review.expiresAtElapsedMillis
+        ))
     }
 
     fun cancelSuggestedOptionReview() {
         state = state.copy(suggestedOptionReview = null)
     }
 
-    fun consumeSuggestedOption(review: QuestionChatSuggestedOptionReview): Boolean {
+    fun consumeSuggestedOption(review: QuestionChatSuggestedOptionReview, nowMillis: Long): Boolean {
         if (review.phase != SuggestedOptionReviewPhase.READY || state.key != review.key ||
             state.suggestedOptionReview != review) return false
+        if (nowMillis >= review.expiresAtElapsedMillis) {
+            state = state.copy(suggestedOptionReview = review.copy(phase = SuggestedOptionReviewPhase.TIMED_OUT))
+            return false
+        }
         state = state.copy(suggestedOptionReview = null)
         return true
     }

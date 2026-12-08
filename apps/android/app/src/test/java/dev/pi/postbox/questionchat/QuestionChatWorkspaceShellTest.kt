@@ -81,7 +81,7 @@ class QuestionChatWorkspaceShellTest {
 
         shell.bind(QuestionChatBindingKey("https://postbox.example/", "ask-1"))
         shell.onActivatedRuntimeReady()
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
 
         assertEquals(QuestionChatWorkspaceTab.QUESTION, shell.state.selectedTab)
         assertEquals("ship", shell.state.suggestedOptionReview?.optionValue)
@@ -101,26 +101,25 @@ class QuestionChatWorkspaceShellTest {
         shell.reconcileSuggestedOption(listOf("Ship"), nowMillis = 10_099)
         val ready = shell.state.suggestedOptionReview!!
         assertEquals(SuggestedOptionReviewPhase.READY, ready.phase)
-        shell.consumeSuggestedOption(original) // A stale WAITING callback cannot consume READY.
+        shell.consumeSuggestedOption(original, nowMillis = 10_099) // A stale WAITING callback cannot consume READY.
         assertEquals(ready, shell.state.suggestedOptionReview)
-        shell.consumeSuggestedOption(ready)
+        shell.consumeSuggestedOption(ready, nowMillis = 10_099)
         assertEquals(null, shell.state.suggestedOptionReview)
         shell.reconcileSuggestedOption(listOf("Ship"), nowMillis = 11_000)
         assertEquals(null, shell.state.suggestedOptionReview)
     }
 
     @Test
-    fun expiryWinsAtDeadlineAndOnlyExplicitRetryCanConvergeAfterTimeout() {
+    fun expiryWinsAtDeadlineAndRepeatedReviewRetriesAfterTimeout() {
         val shell = QuestionChatWorkspaceShell()
         shell.bind(QuestionChatBindingKey("https://a.example/", "q"))
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
         shell.reconcileSuggestedOption(listOf("ship"), SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
         val expired = shell.state.suggestedOptionReview!!
         assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, expired.phase)
-        shell.reviewSuggestedOption("ship", nowMillis = 20_000)
         shell.reconcileSuggestedOption(listOf("ship"), nowMillis = 20_000)
         assertEquals(expired, shell.state.suggestedOptionReview)
-        shell.reviewSuggestedOption("ship", nowMillis = 20_000, retry = true)
+        shell.reviewSuggestedOption("ship", nowMillis = 20_000)
         shell.reconcileSuggestedOption(listOf("ship"), nowMillis = 20_000)
         assertEquals(SuggestedOptionReviewPhase.READY, shell.state.suggestedOptionReview?.phase)
         assertTrue(shell.state.suggestedOptionReview!!.token > expired.token)
@@ -132,23 +131,23 @@ class QuestionChatWorkspaceShellTest {
         val a = QuestionChatBindingKey("https://a.example/", "same-id")
         val b = QuestionChatBindingKey("https://b.example/", "same-id")
         shell.bind(a)
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
         shell.reconcileSuggestedOption(listOf("ship"), 0)
         val original = shell.state.suggestedOptionReview!!
         shell.bind(b)
         assertEquals(null, shell.state.suggestedOptionReview)
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
         shell.reconcileSuggestedOption(listOf("ship"), 0)
         val replacement = shell.state.suggestedOptionReview
-        shell.consumeSuggestedOption(original)
+        shell.consumeSuggestedOption(original, nowMillis = 0)
         assertEquals(replacement, shell.state.suggestedOptionReview)
         shell.bind(null)
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
         assertEquals(null, shell.state.suggestedOptionReview)
         shell.bind(a)
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
         shell.reconcileSuggestedOption(listOf("ship"), 0)
-        shell.consumeSuggestedOption(original)
+        shell.consumeSuggestedOption(original, nowMillis = 0)
         assertTrue(shell.state.suggestedOptionReview!!.token > original.token)
     }
 
@@ -156,10 +155,43 @@ class QuestionChatWorkspaceShellTest {
     fun removingReadyValueCancelsTheTarget() {
         val shell = QuestionChatWorkspaceShell()
         shell.bind(QuestionChatBindingKey("https://a.example/", "q"))
-        shell.reviewSuggestedOption("ship")
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
         shell.reconcileSuggestedOption(listOf("ship"), 0)
         shell.reconcileSuggestedOption(emptyList(), 1)
         assertEquals(null, shell.state.suggestedOptionReview)
+    }
+
+    @Test
+    fun readyTargetHasShortDeadlineAndCannotBeClaimedAtOrAfterIt() {
+        val shell = QuestionChatWorkspaceShell()
+        shell.bind(QuestionChatBindingKey("https://a.example/", "q"))
+        shell.reviewSuggestedOption("ship", nowMillis = 100)
+        shell.reconcileSuggestedOption(listOf("ship"), nowMillis = 200)
+        val ready = shell.state.suggestedOptionReview!!
+        assertEquals(200 + SUGGESTED_OPTION_READY_TIMEOUT_MILLIS, ready.expiresAtElapsedMillis)
+        shell.reconcileSuggestedOption(listOf("ship"), ready.expiresAtElapsedMillis - 1)
+        assertEquals(ready, shell.state.suggestedOptionReview)
+        assertFalse(shell.consumeSuggestedOption(ready, nowMillis = ready.expiresAtElapsedMillis))
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, shell.state.suggestedOptionReview?.phase)
+        shell.reviewSuggestedOption("ship", nowMillis = 10_000)
+        shell.reconcileSuggestedOption(listOf("ship"), nowMillis = 10_000)
+        assertTrue(shell.consumeSuggestedOption(shell.state.suggestedOptionReview!!, nowMillis = 10_001))
+    }
+
+    @Test
+    fun selectingChatCancelsWaitingAndReadyTargets() {
+        val shell = QuestionChatWorkspaceShell()
+        shell.bind(QuestionChatBindingKey("https://a.example/", "q"))
+        shell.reviewSuggestedOption("ship", nowMillis = 0)
+        shell.selectTab(QuestionChatWorkspaceTab.CHAT)
+        shell.reconcileSuggestedOption(listOf("ship"), nowMillis = 1)
+        shell.selectTab(QuestionChatWorkspaceTab.QUESTION)
+        assertEquals(null, shell.state.suggestedOptionReview)
+        shell.reviewSuggestedOption("ship", nowMillis = 2)
+        shell.reconcileSuggestedOption(listOf("ship"), nowMillis = 2)
+        val ready = shell.state.suggestedOptionReview!!
+        shell.selectTab(QuestionChatWorkspaceTab.CHAT)
+        assertFalse(shell.consumeSuggestedOption(ready, nowMillis = 3))
     }
 
 }

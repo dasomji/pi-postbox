@@ -1310,6 +1310,8 @@ private fun QuestionDetailCard(
                 Text(
                     text = if (review.phase == SuggestedOptionReviewPhase.WAITING)
                         "Syncing suggested option with Question… Your answer draft is unchanged."
+                    else if (question.options.any { it.value == review.optionValue })
+                        "The suggested option is now available. Refresh and retry to review it. Your answer draft is unchanged."
                     else "The suggested option has not appeared in Question. Refresh and retry to check again. Your answer draft is unchanged.",
                     color = PostalColors.muted,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
@@ -1318,7 +1320,7 @@ private fun QuestionDetailCard(
                     OutlinedButton(
                         onClick = { onRetrySuggestionReview(review) },
                         modifier = Modifier.heightIn(min = 48.dp).semantics {
-                            contentDescription = "Refresh Question and retry suggested option review"
+                            contentDescription = "Refresh and retry suggested option review in Question"
                         }
                     ) { Text("Refresh and retry") }
                 }
@@ -1539,13 +1541,14 @@ private fun BallotOptionRow(
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     LaunchedEffect(review, enabled, windowFocused) {
         if (review != null && enabled && windowFocused) {
-            bringIntoViewRequester.bringIntoView()
-            // Claim against the live owner after scrolling: replacement/terminal state
-            // can win while bringIntoView suspends. No suspension between claim and focus.
-            if (onConsumeReview(review)) {
-                focusRequester.requestFocus()
-                highlightToken = review.token
-            }
+            handleSuggestedOptionReview(
+                scrollIntoView = { bringIntoViewRequester.bringIntoView() },
+                consume = { onConsumeReview(review) },
+                focus = {
+                    focusRequester.requestFocus()
+                    highlightToken = review.token
+                }
+            )
         }
     }
     LaunchedEffect(highlightToken) {
@@ -1603,7 +1606,11 @@ private fun BallotOptionRow(
             .then(selectionModifier)
             .semantics {
                 if (highlighted) {
-                    stateDescription = "Ready to review. No answer submitted."
+                    val selectionState = when (mode) {
+                        QuestionMode.SINGLE -> if (selected) "Selected" else "Not selected"
+                        QuestionMode.MULTI -> if (selected) "Checked" else "Not checked"
+                    }
+                    stateDescription = "$selectionState. Ready to review. No answer submitted."
                     liveRegion = LiveRegionMode.Polite
                 }
             }

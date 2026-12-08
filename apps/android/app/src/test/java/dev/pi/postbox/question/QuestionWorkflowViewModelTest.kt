@@ -37,6 +37,28 @@ import org.junit.Test
 
 class QuestionWorkflowViewModelTest {
     @Test
+    fun stateEmittedFromIoReconcilesOnTheOwnerDispatcher() = runTest {
+        val ownerThread = Thread.currentThread()
+        var observedThread: Thread? = null
+        val stream = FakePostboxStateStream()
+        val model = QuestionWorkflowViewModel(
+            baseUrl = VERIFIED_BASE_URL,
+            protocolClient = RecordingPostboxProtocolClient(questionWorkflowState()),
+            stateStream = stream,
+            coroutineScope = backgroundScope,
+            onPendingRequestIdsObserved = { observedThread = Thread.currentThread() }
+        )
+        model.start()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            stream.emit(PostboxStateStreamStatus.Connected(questionWorkflowState()))
+        }
+        runCurrent()
+        assertEquals(ownerThread, observedThread)
+        assertEquals(QuestionConnectionState.CONNECTED, model.state.connectionState)
+        model.dispose()
+    }
+
+    @Test
     fun afterVerifiedServerUrlLoadsStateAndDisplaysPendingQuestionsAndSessions() = runTest {
         val client = RecordingPostboxProtocolClient(questionWorkflowState())
         val stream = FakePostboxStateStream()
@@ -1788,6 +1810,8 @@ private class FakePostboxStateStream : PostboxStateStream {
 
     suspend fun emit(status: PostboxStateStreamStatus) {
         mutableStates.emit(status)
+        // Model delivery now resumes on its owner dispatcher, rather than inline.
+        kotlinx.coroutines.yield()
     }
 
     override fun close() {

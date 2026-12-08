@@ -580,7 +580,7 @@ class QuestionWorkflowScreenTest {
         composeRule.waitForIdle()
         composeRule.onNode(hasText("Stage first") and hasClickAction())
             .assertIsDisplayed().assertIsFocused().assertIsNotSelected()
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Ready to review. No answer submitted."))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Not selected. Ready to review. No answer submitted."))
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         composeRule.onNode(hasText("Full suggested description") and hasClickAction()).assertIsDisplayed()
         composeRule.onNode(hasText("Impact: Human review required") and hasClickAction()).assertIsDisplayed()
@@ -621,7 +621,7 @@ class QuestionWorkflowScreenTest {
             .assertIsDisplayed().assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         val expired = review.copy(phase = SuggestedOptionReviewPhase.TIMED_OUT)
         composeRule.runOnIdle { screen.value = screen.value.copy(questionChat = screen.value.questionChat!!.copy(suggestedOptionReview = expired)) }
-        composeRule.onNodeWithContentDescription("Refresh Question and retry suggested option review")
+        composeRule.onNodeWithContentDescription("Refresh and retry suggested option review in Question")
             .assertIsDisplayed().performClick()
         composeRule.runOnIdle {
             assertEquals(expired, retry)
@@ -629,6 +629,59 @@ class QuestionWorkflowScreenTest {
             assertEquals("keep my note", screen.value.visibleQuestion!!.note)
         }
         composeRule.onNodeWithText("Ready to review", substring = false).assertDoesNotExist()
+        composeRule.runOnIdle {
+            screen.value = screen.value.copy(visibleQuestion = question.copy(options = question.options +
+                QuestionOptionUiState("missing", "Newly arrived option", null)))
+        }
+        composeRule.onNodeWithText("The suggested option is now available.", substring = true)
+            .assertIsDisplayed().assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        composeRule.onNodeWithText("The suggested option has not appeared", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("Refresh and retry suggested option review in Question")
+            .assertIsDisplayed().performClick()
+        composeRule.runOnIdle { assertEquals(expired, retry) }
+    }
+
+    @Test
+    fun highlightedOptionAnnouncementRetainsAllRadioAndCheckboxStates() {
+        composeRule.mainClock.autoAdvance = false
+        val key = QuestionChatBindingKey("https://postbox.example/", "ask-review")
+        val question = QuestionDetailUiState(
+            requestId = key.requestId, sessionId = "s", mode = QuestionMode.SINGLE,
+            prompt = "Choose a path", ambiguity = null, forkReference = null,
+            options = listOf(QuestionOptionUiState("proposal", "Stage first", null)),
+            selectedValues = listOf("proposal"), canSubmit = true,
+            availableActions = listOf(QuestionAction.SUBMIT, QuestionAction.CANCEL)
+        )
+        val screen = mutableStateOf(questionScreenState(question))
+        var claims = 0
+        setQuestionScreen(stateProvider = { screen.value }, onConsumeSuggestionReview = {
+            claims++
+            screen.value = screen.value.copy(questionChat = screen.value.questionChat!!.copy(suggestedOptionReview = null))
+            true
+        })
+        val cases = listOf(
+            Triple(QuestionMode.SINGLE, true, "Selected"),
+            Triple(QuestionMode.SINGLE, false, "Not selected"),
+            Triple(QuestionMode.MULTI, true, "Checked"),
+            Triple(QuestionMode.MULTI, false, "Not checked")
+        )
+        cases.forEachIndexed { index, (mode, selected, label) ->
+            composeRule.runOnIdle {
+                screen.value = questionScreenState(question.copy(mode = mode,
+                    selectedValues = if (selected) listOf("proposal") else emptyList())).copy(
+                    questionChat = questionChatWorkflowState(key).copy(suggestedOptionReview =
+                        QuestionChatSuggestedOptionReview(key, "proposal", index.toLong() + 1, 10_000, SuggestedOptionReviewPhase.READY))
+                )
+            }
+            composeRule.mainClock.advanceTimeBy(300)
+            composeRule.onNode(hasText("Stage first") and hasClickAction())
+                .assertIsFocused().assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription,
+                    "$label. Ready to review. No answer submitted."))
+            composeRule.runOnIdle {
+                assertEquals(index + 1, claims)
+                assertEquals(selected, screen.value.visibleQuestion!!.selectedValues.contains("proposal"))
+            }
+        }
     }
 
     @Test

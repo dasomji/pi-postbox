@@ -123,22 +123,31 @@ Suggested-option review belongs to the Question workspace shell, not the Chat
 transcript. Review immediately returns to Question and retains a server-qualified
 request/value/token in RAM. The exact option value must appear in an independently
 authoritative pending Question within **10 seconds** (elapsed realtime, including
-sleep). Duplicate taps do not extend that deadline. Waiting and timeout are visible;
+sleep). An unclaimed ready target expires after another **three seconds**; claims
+check elapsed time even if a coroutine timer has not run. Duplicate pending taps
+do not extend either deadline; tapping an expired suggestion starts an explicit retry. Waiting and timeout are visible;
 **Refresh and retry** starts a fresh bounded attempt and explicitly fetches Question
 state. Late convergence after timeout requires that retry before moving focus.
 Never add an option, select it or submit from Chat state. Preserve the complete
 human draft; ordinary authoritative reconciliation alone removes invalid selections.
 
 The ready row scrolls into view, then claims its token against the live owner and
-requests focus without another suspension. A stale claim cannot move focus. Its local
+requests focus without another suspension. A user-interrupted scroll consumes the
+intent without moving focus; cancelled/disposed effects cannot claim it. Selecting
+the Chat tab cancels review, including when convergence has not happened yet. A stale claim cannot move focus. Its local
 highlight lasts at most **two seconds**, with a polite “Ready to review. No answer
-submitted.” announcement; tab recreation cannot replay a consumed token. Key/server
+submitted.” announcement appended to its selected/checked state; tab recreation
+cannot replay a consumed token. Timeout text reflects whether the exact option has
+since arrived, while focus still requires an explicit retry. Key/server
 changes, terminal/disappearing Questions, protocol mismatch,
 removed ready values and disposal cancel pending review. Acknowledgements/retries
 must match both the original server-qualified key and unique attempt token; a stale
 callback cannot consume a replacement. Review targets and timers are never saved.
 JVM tests use virtual time and an injected elapsed clock; Compose tests cover focus,
 rich option semantics, bounded highlight, live status and explicit retry labels.
+The dashboard state collector inherits the owner's dispatcher (Main in production),
+so reconciliation and focus claims stay on one thread. Test streams yield to their
+collector rather than relying on unconfined inline processing.
 Physical-device TalkBack output still needs separate evidence.
 
 Chat transcript, composer, tools and rendered Markdown are in-memory state. They

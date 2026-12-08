@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import dev.pi.postbox.questionchat.SuggestedOptionReviewPhase
+import dev.pi.postbox.questionchat.SUGGESTED_OPTION_READY_TIMEOUT_MILLIS
 import dev.pi.postbox.questionchat.SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS
 import dev.pi.postbox.protocol.AskOption
 import dev.pi.postbox.protocol.AskOptionProvenance
@@ -472,6 +473,74 @@ class QuestionWorkflowQuestionChatTest {
         assertFalse(workflow.consumeQuestionChatSuggestionReview(ready))
     }
 
+    @Test
+    fun chatTabCancelsReviewBeforeDelayedConvergenceAndReadyClaim() = runTest {
+        val (workflow, _, stream) = reviewFixture()
+        workflow.reviewQuestionChatSuggestion("proposal")
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.CHAT)
+        stream.emit(PostboxStateStreamStatus.Connected(stateWithProposal()))
+        runCurrent()
+        advanceTimeBy(60_000)
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.QUESTION)
+        assertEquals(null, workflow.state.questionChat!!.suggestedOptionReview)
+        workflow.reviewQuestionChatSuggestion("proposal")
+        val ready = workflow.state.questionChat!!.suggestedOptionReview!!
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.CHAT)
+        assertFalse(workflow.consumeQuestionChatSuggestionReview(ready))
+        workflow.selectQuestionChatTab(QuestionChatWorkspaceTab.QUESTION)
+        assertEquals(null, workflow.state.questionChat!!.suggestedOptionReview)
+    }
+
+    @Test
+    fun unclaimedReadyIntentExpiresOnItsOwnTimerAndRepeatReviewRetriesIt() = runTest {
+        val (workflow, client, _) = reviewFixture()
+        workflow.reviewQuestionChatSuggestion("tailnet")
+        val ready = workflow.state.questionChat!!.suggestedOptionReview!!
+        advanceTimeBy(SUGGESTED_OPTION_READY_TIMEOUT_MILLIS - 1)
+        runCurrent()
+        assertEquals(SuggestedOptionReviewPhase.READY, workflow.reviewPhase())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, workflow.reviewPhase())
+        assertFalse(workflow.consumeQuestionChatSuggestionReview(ready))
+        workflow.reviewQuestionChatSuggestion("tailnet")
+        runCurrent()
+        assertEquals(1, client.stateFetches)
+        assertEquals(SuggestedOptionReviewPhase.READY, workflow.reviewPhase())
+        assertTrue(workflow.state.questionChat!!.suggestedOptionReview!!.token > ready.token)
+    }
+
+    @Test
+    fun readyClaimChecksElapsedDeadlineEvenBeforeCoroutineTimerCanRun() = runTest {
+        var elapsed = 0L
+        val (workflow, _, _) = reviewFixture(clock = { elapsed })
+        workflow.reviewQuestionChatSuggestion("tailnet")
+        val ready = workflow.state.questionChat!!.suggestedOptionReview!!
+        elapsed = SUGGESTED_OPTION_READY_TIMEOUT_MILLIS
+        assertFalse(workflow.consumeQuestionChatSuggestionReview(ready))
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, workflow.reviewPhase())
+    }
+
+    @Test
+    fun repeatedReviewOfTimedOutValueRefreshesAndConvergesWhenOptionHasArrived() = runTest {
+        val (workflow, client, stream) = reviewFixture()
+        workflow.reviewQuestionChatSuggestion("proposal")
+        advanceTimeBy(SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS)
+        runCurrent()
+        val expired = workflow.state.questionChat!!.suggestedOptionReview!!
+        client.currentState = stateWithProposal()
+        stream.emit(PostboxStateStreamStatus.Connected(client.currentState))
+        runCurrent()
+        assertEquals(SuggestedOptionReviewPhase.TIMED_OUT, workflow.reviewPhase())
+        workflow.reviewQuestionChatSuggestion("proposal")
+        runCurrent()
+        assertEquals(1, client.stateFetches)
+        assertEquals(SuggestedOptionReviewPhase.READY, workflow.reviewPhase())
+        assertTrue(workflow.state.questionChat!!.suggestedOptionReview!!.token > expired.token)
+        assertEquals(emptyList<String>(), workflow.state.visibleQuestion!!.selectedValues)
+        assertEquals(0, client.answers)
+    }
+
     private fun QuestionWorkflowViewModel.reviewPhase() = state.questionChat?.suggestedOptionReview?.phase
 
     private fun stateWithProposal() = questionWorkflowState(requests = listOf(singlePendingQuestion().copy(
@@ -607,6 +676,8 @@ private class FakeWorkflowStateStream : PostboxStateStream {
     override fun start() = Unit
     suspend fun emit(status: PostboxStateStreamStatus) {
         mutableStates.emit(status)
+        // Model delivery now resumes on its owner dispatcher, rather than inline.
+        kotlinx.coroutines.yield()
     }
     override fun close() = Unit
 }

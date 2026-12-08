@@ -37,7 +37,6 @@ import dev.pi.postbox.questionchat.QuestionChatWorkspaceTab
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -127,7 +126,9 @@ class QuestionWorkflowViewModel(
             applySnapshot(snapshot = prefetched, previousVisible = state.visibleQuestion)
         }
 
-        streamJob = coroutineScope.launch(context = Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        // Stay on the owner's dispatcher (Main in production), including resumed SSE
+        // delivery, so reconciliation and UI claims share one thread.
+        streamJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
             stateStream.states.collect { status -> handleStreamStatus(status) }
         }
         stateStream.start()
@@ -242,13 +243,18 @@ class QuestionWorkflowViewModel(
         val visible = state.visibleQuestion ?: return
         if (state.protocolMismatch != null || expectedKey == null || expectedKey != questionChatShell.state.key ||
             visible.terminalState != null || visible.availableActions.isEmpty()) return
+        updateQuestionChatState() // Expire elapsed intent before classifying a repeat tap.
+        val current = questionChatShell.state.suggestedOptionReview
+        if (current?.optionValue == optionValue && current.phase == SuggestedOptionReviewPhase.TIMED_OUT) {
+            retryQuestionChatSuggestionReview(current)
+            return
+        }
         questionChatShell.reviewSuggestedOption(optionValue, reviewMonotonicMillis())
         updateQuestionChatState()
-        scheduleSuggestedOptionReviewTimeout()
     }
 
     fun consumeQuestionChatSuggestionReview(review: QuestionChatSuggestedOptionReview): Boolean {
-        val consumed = questionChatShell.consumeSuggestedOption(review)
+        val consumed = questionChatShell.consumeSuggestedOption(review, reviewMonotonicMillis())
         updateQuestionChatState()
         return consumed
     }
@@ -258,14 +264,13 @@ class QuestionWorkflowViewModel(
             questionChatShell.state.suggestedOptionReview != review || review.phase != SuggestedOptionReviewPhase.TIMED_OUT) return
         questionChatShell.reviewSuggestedOption(review.optionValue, reviewMonotonicMillis(), retry = true)
         updateQuestionChatState()
-        scheduleSuggestedOptionReviewTimeout()
         refreshQuestions()
     }
 
     private fun scheduleSuggestedOptionReviewTimeout() {
         suggestedOptionReviewJob?.cancel()
         val review = questionChatShell.state.suggestedOptionReview ?: return
-        if (review.phase != SuggestedOptionReviewPhase.WAITING) return
+        if (review.phase == SuggestedOptionReviewPhase.TIMED_OUT) return
         suggestedOptionReviewJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
             delay((review.expiresAtElapsedMillis - reviewMonotonicMillis()).coerceIn(0L, SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS))
             if (questionChatShell.state.suggestedOptionReview == review) updateQuestionChatState()
@@ -1025,7 +1030,6 @@ class QuestionWorkflowViewModel(
         }
         val shellState = questionChatShell.state
         val suggestedOptionReview = shellState.suggestedOptionReview
-        if (suggestedOptionReview?.phase != SuggestedOptionReviewPhase.WAITING) suggestedOptionReviewJob?.cancel()
         state = state.copy(
             questionChat = shellState.key?.let { key ->
                 QuestionChatWorkflowUiState(
@@ -1038,6 +1042,8 @@ class QuestionWorkflowViewModel(
                 )
             }
         )
+        // Both convergence and unclaimed READY intent use absolute elapsed deadlines.
+        scheduleSuggestedOptionReviewTimeout()
     }
 }
 

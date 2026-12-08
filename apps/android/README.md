@@ -91,10 +91,13 @@ values or Note. Android waits up to 10 seconds for the suggested option's exact
 value in Question state. It never creates an option from Chat output. If the
 option is delayed, the form shows syncing status; after the deadline, use
 **Refresh and retry** to fetch Question state and try again. A late update does
-not move focus until you retry.
+not move focus until you retry; the status tells you when the option has arrived.
+Tapping **View in Question** again after timeout also retries.
 
-When the option is available, Android scrolls to it, focuses it once and highlights
-it for two seconds with “Ready to review. No answer submitted.” You still choose
+When the option is available, Android has three seconds to scroll to it and focus
+it once; an unclaimed target expires and offers retry. Returning to the Chat tab
+cancels review. Scrolling yourself interrupts the jump and consumes the review
+intent without taking focus. A focused option is highlighted for two seconds with “Ready to review. No answer submitted.” You still choose
 an option and submit through the ordinary Question form. The full description,
 impact and **Suggested in Chat** badge come from Question state. Switching
 Questions or servers, resolving the Question or ending the app process discards the
