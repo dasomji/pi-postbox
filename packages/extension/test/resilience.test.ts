@@ -27,7 +27,15 @@ const askPayload: AskCreatePayload = {
 const LOCAL_POSTBOX_URL = "http://127.0.0.1:32187/";
 const TAILNET_POSTBOX_URL = "https://postbox.tailnet.example:32187";
 
+const clients: PostboxClient[] = [];
+
+function cleanupClients(): void {
+  for (const client of clients.splice(0)) client.stop();
+  FakeSocket.instances = [];
+}
+
 afterEach(() => {
+  cleanupClients();
   vi.useRealTimers();
 });
 
@@ -40,6 +48,7 @@ class FakeSocket {
   readyState = FakeSocket.CONNECTING;
   sent: unknown[] = [];
   private readonly listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  private readonly sentListeners = new Set<() => void>();
 
   constructor(readonly url: string) {
     FakeSocket.instances.push(this);
@@ -53,6 +62,27 @@ class FakeSocket {
 
   send(data: string): void {
     this.sent.push(JSON.parse(data));
+    for (const listener of this.sentListeners) listener();
+  }
+
+  // Wait for the end of the async delivery operation, including replay acks,
+  // rather than polling an earlier callback or durable-write side effect.
+  waitForSent(type: string, count = 1): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.sentListeners.delete(check);
+        const types = this.sent.map((message) => (message as { type?: string }).type);
+        reject(new Error(`Timed out waiting for ${count} ${type} message(s); sent types: ${JSON.stringify(types)}`));
+      }, 2_000);
+      const check = () => {
+        if (this.sent.filter((message) => (message as { type?: string }).type === type).length < count) return;
+        clearTimeout(timeout);
+        this.sentListeners.delete(check);
+        resolve();
+      };
+      this.sentListeners.add(check);
+      check();
+    });
   }
 
   close(): void {
@@ -79,7 +109,7 @@ class FakeSocket {
 }
 
 function createClient(options: Partial<ConstructorParameters<typeof PostboxClient>[0]> = {}): PostboxClient {
-  return new PostboxClient({
+  const client = new PostboxClient({
     serverUrl: "http://postbox.local",
     registration,
     heartbeatMs: 60_000,
@@ -88,6 +118,8 @@ function createClient(options: Partial<ConstructorParameters<typeof PostboxClien
     WebSocketImpl: FakeSocket as never,
     ...options
   });
+  clients.push(client);
+  return client;
 }
 
 function selectedTarget(url: string, role: "dev" | "production" = "dev", instanceId = `${role}-instance`) {
@@ -259,9 +291,7 @@ describe("PostboxClient pending ask resilience", () => {
       }
     });
 
-    await vi.waitFor(() => expect(socket.sent.some((message) =>
-      (message as { type?: string }).type === "answer.available.ack"
-    )).toBe(true));
+    await socket.waitForSent("answer.available.ack");
     expect(ownerQuestionStateChanges).toEqual(["changed"]);
     client.stop();
   });
@@ -340,6 +370,42 @@ describe("PostboxClient pending ask resilience", () => {
     const stopped = restarted.query("question.list", { sessionId: "session-1" });
     restarted.stop();
     await expect(stopped).rejects.toThrow("stopped");
+    client.stop();
+  });
+
+  it("keeps a previous test's scheduled reconnect out of the next client's replay sockets", async () => {
+    vi.useFakeTimers();
+    const previous = createClient();
+    previous.start();
+    const previousSocket = FakeSocket.instances[0]!;
+    previousSocket.open();
+    previousSocket.close();
+
+    // Model the discovery-query test ending with a reconnect still pending,
+    // then a later test replacing the shared socket list before that timer fires.
+    cleanupClients();
+    const client = createClient();
+    client.start();
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    const answer = client.ask(askPayload);
+    void answer.catch(() => undefined);
+    first.close();
+
+    await vi.advanceTimersByTimeAsync(100);
+    const replaySocket = FakeSocket.instances[1]!;
+    replaySocket.open();
+    expect(replaySocket.sent).toEqual([
+      expect.objectContaining({ type: "session.register" }),
+      expect.objectContaining({ type: "ask.create", payload: expect.objectContaining({ requestId: askPayload.requestId }) })
+    ]);
+    expect(FakeSocket.instances).toHaveLength(2);
+    const result: AskResult = {
+      status: "answered", requestId: askPayload.requestId,
+      selectedValues: ["yes"], resolvedAt: "2026-06-03T00:00:01.000Z"
+    };
+    replaySocket.serverMessage({ type: "ask.resolved", requestId: askPayload.requestId, payload: result });
+    await expect(answer).resolves.toEqual(result);
   });
 
   it("bounds get_answer when the server never returns a correlated result", async () => {
@@ -610,7 +676,7 @@ describe("PostboxClient pending ask resilience", () => {
     } };
     socket.serverMessage(message);
     socket.serverMessage(message);
-    await vi.waitFor(() => expect(notifications).toHaveLength(1));
+    await socket.waitForSent("answer.available.ack", 2);
     expect(notifications).toEqual([message.payload]);
     expect(socket.sent.filter((value) => (value as { type?: string }).type === "answer.available.ack")).toHaveLength(2);
     client.stop();
@@ -632,7 +698,9 @@ describe("PostboxClient pending ask resilience", () => {
       questionId: "question-crash", question: "Recover?", answerId: "answer-crash"
     } };
     firstSocket.serverMessage(replay);
-    await vi.waitFor(() => expect(firstNotifications).toHaveLength(1));
+    await firstSocket.waitForSent("answer.available.ack");
+    expect(firstNotifications).toEqual([replay.payload]);
+    expect(durable.has("answer-crash")).toBe(true);
     // Simulate the process dying after durable inbox write and UI delivery while
     // the server never receives the ack recorded by this fake transport.
     first.stop();
@@ -643,7 +711,7 @@ describe("PostboxClient pending ask resilience", () => {
     const restartedSocket = FakeSocket.instances[1];
     restartedSocket.open();
     restartedSocket.serverMessage(replay);
-    await vi.waitFor(() => expect(restartedSocket.sent.some((value) => (value as { type?: string }).type === "answer.available.ack")).toBe(true));
+    await restartedSocket.waitForSent("answer.available.ack");
     expect(restartedNotifications).toEqual([]);
     restarted.stop();
   });
@@ -657,8 +725,12 @@ describe("PostboxClient pending ask resilience", () => {
     };
     // Simulate a prior process that persisted receipt then crashed before callback.
     states.set("answer-pending", "pending");
+    let deliveryFailed!: (status: string) => void;
+    const failure = new Promise<string>((resolve) => { deliveryFailed = resolve; });
     let calls = 0;
-    const client = createClient({ answerNotificationInbox: inbox, onAnswerAvailable: () => {
+    const client = createClient({ answerNotificationInbox: inbox, onStatus: (status) => {
+      if (status.startsWith("answer-notification-persist-error:")) deliveryFailed(status);
+    }, onAnswerAvailable: () => {
       calls += 1;
       if (calls === 1) throw new Error("UI unavailable");
     } });
@@ -669,11 +741,13 @@ describe("PostboxClient pending ask resilience", () => {
       questionId: "question-pending", question: "Retry?", answerId: "answer-pending"
     } };
     socket.serverMessage(message);
-    await vi.waitFor(() => expect(calls).toBe(1));
+    await expect(failure).resolves.toBe("answer-notification-persist-error:UI unavailable");
+    expect(calls).toBe(1);
     expect(states.get("answer-pending")).toBe("pending");
     expect(socket.sent.some((value) => (value as { type?: string }).type === "answer.available.ack")).toBe(false);
     socket.serverMessage(message);
-    await vi.waitFor(() => expect(states.get("answer-pending")).toBe("delivered"));
+    await socket.waitForSent("answer.available.ack");
+    expect(states.get("answer-pending")).toBe("delivered");
     expect(calls).toBe(2);
     expect(socket.sent.some((value) => (value as { type?: string }).type === "answer.available.ack")).toBe(true);
     client.stop();
@@ -691,8 +765,13 @@ describe("PostboxClient pending ask resilience", () => {
       }
     };
     const ownerVisible = new Set<string>();
+    let deliveryFailed!: (status: string) => void;
+    const failure = new Promise<string>((resolve) => { deliveryFailed = resolve; });
     const client = createClient({
       answerNotificationInbox: inbox,
+      onStatus: (status) => {
+        if (status.startsWith("answer-notification-persist-error:")) deliveryFailed(status);
+      },
       onAnswerAvailable: (_notification, deliveryId) => { ownerVisible.add(deliveryId); }
     });
     client.start();
@@ -702,10 +781,12 @@ describe("PostboxClient pending ask resilience", () => {
       questionId: "question-seam", question: "Exactly once?", answerId: "answer-seam"
     } };
     socket.serverMessage(message);
-    await vi.waitFor(() => expect(ownerVisible.size).toBe(1));
+    await expect(failure).resolves.toBe("answer-notification-persist-error:simulated crash before delivered commit");
+    expect(ownerVisible.size).toBe(1);
     expect(state).toBe("pending");
     socket.serverMessage(message);
-    await vi.waitFor(() => expect(state).toBe("delivered"));
+    await socket.waitForSent("answer.available.ack");
+    expect(state).toBe("delivered");
     expect(ownerVisible).toEqual(new Set(["answer-seam"]));
     expect(socket.sent.some((value) => (value as { type?: string }).type === "answer.available.ack")).toBe(true);
     client.stop();
