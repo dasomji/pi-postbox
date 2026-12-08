@@ -6,6 +6,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
@@ -61,7 +62,7 @@ class PostboxStateStreamTest {
         )
         val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString(), reconnectDelayMs = 60_000L)
         val connectedStates = mutableListOf<PostboxStateStreamStatus.Connected>()
-        val collection = launch {
+        val collection = launch(start = CoroutineStart.UNDISPATCHED) {
             stream.states.filterIsInstance<PostboxStateStreamStatus.Connected>().take(2).toList(connectedStates)
         }
         try {
@@ -94,7 +95,7 @@ class PostboxStateStreamTest {
         )
         val connectedStates = mutableListOf<PostboxStateStreamStatus.Connected>()
 
-        val collection = launch {
+        val collection = launch(start = CoroutineStart.UNDISPATCHED) {
             stream.states
                 .filterIsInstance<PostboxStateStreamStatus.Connected>()
                 .take(2)
@@ -143,14 +144,14 @@ class PostboxStateStreamTest {
         val malformedStatuses = mutableListOf<PostboxStateStreamStatus.Reconnecting>()
         val connectedStates = mutableListOf<PostboxStateStreamStatus.Connected>()
 
-        val malformedCollection = launch {
+        val malformedCollection = launch(start = CoroutineStart.UNDISPATCHED) {
             stream.states
                 .filterIsInstance<PostboxStateStreamStatus.Reconnecting>()
                 .filter { it.reason.startsWith("Malformed state event") }
                 .take(1)
                 .toList(malformedStatuses)
         }
-        val connectedCollection = launch {
+        val connectedCollection = launch(start = CoroutineStart.UNDISPATCHED) {
             stream.states
                 .filterIsInstance<PostboxStateStreamStatus.Connected>()
                 .take(1)
