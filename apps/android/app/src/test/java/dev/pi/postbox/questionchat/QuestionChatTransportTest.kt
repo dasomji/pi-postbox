@@ -127,6 +127,30 @@ class QuestionChatTransportTest {
     }
 
     @Test
+    fun steerAckAndExplicitSameIdReplayPreserveWirePayload() = runTest {
+        repeat(2) { server.enqueue(jsonResponse("""{"status":"accepted","clientCommandId":"same-id","mode":"steer"}""")) }
+        val client = OkHttpQuestionChatHttpClient(server.url("/").toString())
+        repeat(2) {
+            val result = client.sendMessage("ask-1", "same-id", "steer text") as QuestionChatCommandResult.Accepted
+            assertEquals(QuestionChatSendMode.STEER, result.response.mode)
+        }
+        val first = server.takeRequest(1, TimeUnit.SECONDS) ?: error("missing request")
+        val second = server.takeRequest(1, TimeUnit.SECONDS) ?: error("missing retry")
+        assertEquals(first.body.readUtf8(), second.body.readUtf8())
+    }
+
+    @Test
+    fun disconnectedCommandIsNotAutomaticallyReplayed() = runTest {
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        val client = OkHttpQuestionChatHttpClient(server.url("/").toString())
+        try {
+            client.sendMessage("ask-1", "same-id", "text")
+            fail("Expected a connection failure")
+        } catch (_: java.io.IOException) { /* owner must classify this as ambiguous */ }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
     fun fetchSnapshotReturnsTypedUnavailableResult() = runTest {
         server.enqueue(
             MockResponse()
@@ -254,6 +278,19 @@ class QuestionChatTransportTest {
             // expected
         }
         assertTrue(job.isCancelled)
+    }
+
+    @Test
+    fun unopenedStreamPreservesTypedUnavailableReasonForReattachment() = runTest {
+        server.enqueue(jsonResponse(chatUnavailableResponse("chat_not_started", "relay restarted")).setResponseCode(409))
+        val failure = kotlinx.coroutines.CompletableDeferred<Throwable>()
+        val connection = OkHttpQuestionChatEventTransport(server.url("/").toString()).open("ask-1") {
+            if (it is QuestionChatEventTransportFact.Failure) failure.complete(it.throwable)
+        }
+        try {
+            val error = failure.await() as QuestionChatUnavailableException
+            assertEquals(QuestionChatAvailabilityCode.CHAT_NOT_STARTED, error.error.code)
+        } finally { connection.close() }
     }
 
     @Test

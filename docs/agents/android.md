@@ -54,6 +54,27 @@ Open/buffer SSE before fetching the authoritative snapshot; reconnect must take 
 new snapshot before applying events. Keep this separate from the dashboard state
 stream. Backgrounding cancels work; resume reconstructs it from the live runtime.
 
+Send, Steer and Stop share one unresolved operation. UUID command IDs survive only
+in a single bounded RAM retry slot (8,000 characters for Send/Steer, ID only for
+Stop). An ACK changes feedback, never transcript or lifecycle; its `turn`/`steer`
+mode comes from the server. Missing, mismatched, cancelled or timed-out ACKs trigger
+a fresh stream-first synchronization. Only then can **Retry command** explicitly
+resend the same ID and payload; neither OkHttp nor reconnect replays commands.
+Foreground pauses retain that ambiguous slot, while terminal resolution, key
+replacement and disposal destroy it. Process recreation starts with an empty owner
+and probes the private runtime. Terminal state blocks probe, activation, resume,
+parse and late ACK work even when no snapshot exists yet.
+
+EOF, failure and invalid/gapped frames close the old stream before reconnect.
+Automatic retries wait 0.5, 1, 2, 4 and 8 seconds, then require explicit Retry;
+backgrounding cancels the delay. A server that lost its transient Chat registration
+is reattached idempotently before opening a fresh stream and snapshot. Stream opening has a 10-second deadline and the
+fresh snapshot has a 15-second deadline. A 64-event synchronization buffer forces
+resynchronization on overflow. `QuestionChatRecoveryTest` uses virtual time for
+command races and lifecycle recovery; the repository privacy guard rejects retry
+routes to persistence/logging and the workflow test checks the durable answer
+store receives no Chat writes.
+
 Chat transcript, composer, tools and rendered Markdown are in-memory state. They
 must not enter SavedState, preferences, diagnostics or the encrypted Question
 answer-draft store. `question/AndroidKeystoreQuestionDraftStore.kt` persists only

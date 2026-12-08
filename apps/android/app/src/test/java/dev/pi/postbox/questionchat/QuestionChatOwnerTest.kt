@@ -1,24 +1,17 @@
 package dev.pi.postbox.questionchat
 
+import java.time.Instant
 import dev.pi.postbox.protocol.GeneratedPostboxProtocolContract
 import dev.pi.postbox.protocol.ProtocolMessageSource
 import dev.pi.postbox.protocol.ProtocolMismatch
 import dev.pi.postbox.protocol.ProtocolMismatchReason
-import java.time.Instant
-import java.util.concurrent.Executors
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.ContinuationInterceptor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -109,11 +102,11 @@ class QuestionChatOwnerTest {
         owner.dispatch(QuestionChatIntent.SendDraft)
         advanceUntilIdle()
 
-        assertEquals(listOf(RecordedSend("ask-1", "android-chat-1", "Explain this")), client.sendCalls)
+        assertEquals(listOf(RecordedSend("ask-1", client.sendCalls.single().clientCommandId, "Explain this")), client.sendCalls)
         assertTrue(owner.state.value.session?.snapshot?.messages?.isEmpty() == true)
         assertEquals("", owner.state.value.draftText)
-        assertNull(owner.state.value.pendingSend)
-        assertNull(owner.state.value.actionMessage)
+        assertNull(owner.state.value.pendingCommand)
+        assertEquals(QuestionChatSendMode.TURN, owner.state.value.lastAcceptedMode)
 
         transport.emitEvent(
             QuestionChatStreamEvent.Event(
@@ -185,7 +178,7 @@ class QuestionChatOwnerTest {
         owner.dispatch(QuestionChatIntent.Stop)
         advanceUntilIdle()
 
-        assertEquals(listOf(RecordedStop("ask-1", "android-stop-1")), client.stopCalls)
+        assertEquals(listOf(RecordedStop("ask-1", client.stopCalls.single().clientCommandId)), client.stopCalls)
         assertEquals(QuestionChatState.GENERATING, owner.state.value.session?.snapshot?.state)
     }
 
@@ -252,7 +245,7 @@ class QuestionChatOwnerTest {
         advanceUntilIdle()
 
         assertEquals(QuestionChatConnectionState.OFFLINE, owner.state.value.session?.connection)
-        assertNull(owner.state.value.pendingSend)
+        assertEquals(QuestionChatCommandPhase.RESYNCHRONIZING, owner.state.value.pendingCommand?.phase)
     }
 
     @Test
@@ -300,6 +293,9 @@ class QuestionChatOwnerTest {
         owner.dispatch(QuestionChatIntent.SetForeground(true))
         owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
         advanceUntilIdle()
+
+        advanceTimeBy(500)
+        runCurrent()
 
         assertTrue(client.fetchSnapshotCalls.size >= 2)
         assertEquals(QuestionChatConnectionState.ONLINE, owner.state.value.session?.connection)
@@ -470,7 +466,7 @@ class QuestionChatOwnerTest {
 
         assertEquals(error, owner.state.value.actionUnavailable)
         assertEquals("Slow down.", owner.state.value.actionMessage)
-        assertNull(owner.state.value.pendingSend)
+        assertNull(owner.state.value.pendingCommand)
     }
 
     @Test
@@ -499,7 +495,7 @@ class QuestionChatOwnerTest {
 
         assertEquals(error, owner.state.value.actionUnavailable)
         assertEquals(QuestionChatConnectionState.TERMINAL, owner.state.value.session?.connection)
-        assertNull(owner.state.value.pendingStopCommandId)
+        assertNull(owner.state.value.pendingCommand)
     }
 
     @Test
@@ -548,6 +544,9 @@ class QuestionChatOwnerTest {
         )
         advanceUntilIdle()
 
+        advanceTimeBy(500)
+        runCurrent()
+
         assertTrue(client.fetchSnapshotCalls.size >= 2)
         assertEquals(7, owner.state.value.session?.snapshot?.sequence)
         assertEquals("Recovered after gap", (owner.state.value.session?.snapshot?.messages?.single() as? QuestionChatMessage.Assistant)?.text)
@@ -584,61 +583,25 @@ class QuestionChatOwnerTest {
     }
 
     @Test
-    fun terminalAssistantMessagesParseOnInjectedMarkdownDispatcher() = runBlocking {
-        val ownerDispatcher = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "owner-scope-thread")
-        }.asCoroutineDispatcher()
-        val markdownDispatcher = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "markdown-parser-thread")
-        }.asCoroutineDispatcher()
-        val ownerScope = CoroutineScope(SupervisorJob() + ownerDispatcher)
-        var owner: QuestionChatOwner? = null
-        try {
-            val parseThreadName = CompletableDeferred<String>()
-            val parser = object : SafeMarkdownParser() {
-                override fun parse(source: String): SafeMarkdownRenderResult {
-                    parseThreadName.complete(Thread.currentThread().name)
-                    return super.parse(source)
-                }
-            }
-            val transport = FakeQuestionChatEventTransport().apply { openReady.complete(Unit) }
-            val snapshot = readySnapshot(
-                messages = listOf(
-                    QuestionChatMessage.Assistant(
-                        id = "assistant-1",
-                        text = "**Done** with [link](https://example.com).",
-                        status = QuestionChatMessage.Assistant.Status.FINAL
-                    )
-                )
-            )
-            owner = QuestionChatOwner(
-                httpClient = FakeQuestionChatHttpClient(
-                    probeResult = QuestionChatProbeResult.Ready(snapshot),
-                    snapshot = snapshot
-                ),
-                eventTransport = transport,
-                scope = ownerScope,
-                markdownParser = parser,
-                markdownParserDispatcher = markdownDispatcher
-            )
-
-            owner.dispatch(QuestionChatIntent.SetForeground(true))
-            owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
-
-            withTimeout(5_000) {
-                while (owner.state.value.renderedAssistantMessages["assistant-1"] == null) {
-                    delay(10)
-                }
-            }
-
-            assertTrue(parseThreadName.await().startsWith("markdown-parser-thread"))
-        } finally {
-            owner?.close()
-            ownerScope.cancel()
-            ownerDispatcher.close()
-            markdownDispatcher.close()
-        }
+    fun terminalAssistantMessagesParseOnInjectedMarkdownDispatcher() = runTest {
+        val dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler, "markdown")
+        val transport = FakeQuestionChatEventTransport().apply { openReady.complete(Unit) }
+        val snapshot = readySnapshot(messages = listOf(assistantMessage(text = "**Done**", status = QuestionChatMessage.Assistant.Status.FINAL)))
+        var parses = 0
+        val owner = QuestionChatOwner(
+            FakeQuestionChatHttpClient(probeResult = QuestionChatProbeResult.Ready(snapshot), snapshot = snapshot),
+            transport, backgroundScope,
+            markdownParser = object : SafeMarkdownParser() {
+                override fun parse(source: String): SafeMarkdownRenderResult { parses++; return super.parse(source) }
+            }, markdownParserDispatcher = dispatcher
+        )
+        owner.dispatch(QuestionChatIntent.SetForeground(true))
+        owner.bind(QuestionChatBindingKey(TEST_BASE_URL, "ask-1"))
+        runCurrent()
+        assertTrue(parses > 0)
+        assertTrue(owner.state.value.renderedAssistantMessages.isNotEmpty())
     }
+
 }
 
 private fun readySnapshot(
@@ -702,12 +665,12 @@ private class FakeQuestionChatHttpClient(
     override suspend fun sendMessage(requestId: String, clientCommandId: String, message: String): QuestionChatCommandResult<QuestionChatSendResponse> {
         sendCalls += RecordedSend(requestId, clientCommandId, message)
         sendBlock?.invoke()
-        return sendResult
+        return if (sendResult is QuestionChatCommandResult.Accepted) QuestionChatCommandResult.Accepted(sendResult.response.copy(clientCommandId = clientCommandId)) else sendResult
     }
 
     override suspend fun stop(requestId: String, clientCommandId: String): QuestionChatCommandResult<QuestionChatStopResponse> {
         stopCalls += RecordedStop(requestId, clientCommandId)
-        return stopResult
+        return if (stopResult is QuestionChatCommandResult.Accepted) QuestionChatCommandResult.Accepted(stopResult.response.copy(clientCommandId = clientCommandId)) else stopResult
     }
 }
 

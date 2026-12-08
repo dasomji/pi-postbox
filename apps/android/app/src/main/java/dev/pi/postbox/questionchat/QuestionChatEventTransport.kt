@@ -65,7 +65,16 @@ class OkHttpQuestionChatEventTransport(
                         source = ProtocolMessageSource.QUESTION_CHAT_STREAM
                     )
                     if (!response.isSuccessful) {
-                        throw QuestionChatTransportException("Question Chat event stream failed with HTTP ${response.code}")
+                        val body = response.body ?: throw QuestionChatTransportException("Missing Question Chat stream error")
+                        val decoded = compatibilityGate.decodeHttpResponse(
+                            rawMessage = body.readUtf8Bounded(QuestionChatTransportLimits.SMALL_JSON_BODY_MAX_BYTES),
+                            statusCode = response.code,
+                            responseProtocolVersion = response.header(POSTBOX_PROTOCOL_VERSION_HEADER),
+                            source = ProtocolMessageSource.QUESTION_CHAT_STREAM
+                        ) { it }
+                        val error = (parseSnapshotEnvelope(decoded) as? SnapshotEnvelope.Unavailable)?.error
+                            ?: throw QuestionChatTransportException("Invalid Question Chat stream error")
+                        throw QuestionChatUnavailableException(error)
                     }
                     ready.complete(Unit)
                     onFact(QuestionChatEventTransportFact.Open)

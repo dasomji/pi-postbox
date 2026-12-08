@@ -14,6 +14,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -229,6 +231,34 @@ class QuestionChatUiTest {
         assertTrue(visualHeight <= with(composeRule.density) { 32.dp.toPx() } + 1f)
     }
 
+    @Test
+    fun generatingComposerOffersSteerAndAuthoritativeModeFeedback() {
+        val workflow = questionChatWorkflow().let { it.copy(owner = it.owner.copy(
+            draftText = "Change direction", actionMessage = "Steer accepted.",
+            lastAcceptedMode = dev.pi.postbox.questionchat.QuestionChatSendMode.STEER)) }
+        composeRule.setContent { TestTheme {
+            QuestionChatPanel(workflow, {}, {}, {}, {}, {}, {}, Modifier.fillMaxSize())
+        } }
+        composeRule.onNodeWithContentDescription("Steer").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        composeRule.onAllNodesWithContentDescription("Stop").assertCountEquals(0)
+        composeRule.onNodeWithText("Steer accepted.").assertIsDisplayed()
+    }
+
+    @Test
+    fun ambiguousCommandDisablesNewCommandsAndOffersExplicitRetry() {
+        var retries = 0
+        val workflow = questionChatWorkflow(state = QuestionChatState.READY).let { it.copy(owner = it.owner.copy(
+            pendingCommand = dev.pi.postbox.questionchat.QuestionChatPendingCommand("same-id", "private",
+                dev.pi.postbox.questionchat.QuestionChatCommandPhase.RETRYABLE),
+            actionMessage = "Command outcome unknown.")) }
+        composeRule.setContent { TestTheme {
+            QuestionChatPanel(workflow, { retries++ }, {}, {}, {}, {}, {}, Modifier.fillMaxSize())
+        } }
+        composeRule.onNodeWithContentDescription("Send").assertIsNotEnabled()
+        composeRule.onNodeWithText("Retry command").assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        composeRule.runOnIdle { org.junit.Assert.assertEquals(1, retries) }
+    }
+
     private fun assertWorkspaceBorderColor(expected: Color) {
         val pixels = composeRule.onNodeWithTag(QUESTION_CHAT_WORKSPACE_TEST_TAG).captureToImage().toPixelMap()
         val sample = pixels[pixels.width / 2, minOf(4, pixels.height - 1)]
@@ -280,7 +310,7 @@ private fun questionChatWorkflow(
                 ),
                 connection = connection
             ),
-            draftText = "Explain this"
+            draftText = ""
         ),
         tabsVisible = true,
         selectedTab = QuestionChatWorkspaceTab.CHAT,

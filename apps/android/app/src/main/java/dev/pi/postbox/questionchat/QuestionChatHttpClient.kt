@@ -11,9 +11,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -52,6 +50,12 @@ class OkHttpQuestionChatHttpClient(
     private val httpClient: OkHttpClient = defaultQuestionChatHttpClient(),
     private val compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate()
 ) : QuestionChatHttpClient {
+    // A command may only be replayed by an explicit owner Retry with the same ID.
+    private val commandHttpClient = httpClient.newBuilder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
     private val base: HttpUrl = baseUrl.toPostboxBaseUrl()
 
     override suspend fun activateExact(requestId: String): QuestionChatActivationResult =
@@ -130,22 +134,9 @@ class OkHttpQuestionChatHttpClient(
         request: Request,
         maxBytes: Int,
         transform: (Int, JsonObject) -> T
-    ): T = withContext(Dispatchers.IO) {
-        execute(request).use { response ->
-            val body = response.body ?: throw QuestionChatTransportException("Missing Question Chat response body")
-            val rawBody = body.readUtf8Bounded(maxBytes)
-            val decoded = compatibilityGate.decodeHttpResponse(
-                rawMessage = rawBody,
-                statusCode = response.code,
-                responseProtocolVersion = response.header(POSTBOX_PROTOCOL_VERSION_HEADER),
-                source = ProtocolMessageSource.QUESTION_CHAT_HTTP
-            ) { it }
-            transform(response.code, decoded)
-        }
-    }
-
-    private suspend fun execute(request: Request): Response = suspendCancellableCoroutine { continuation ->
-        val call = httpClient.newCall(request)
+    ): T = suspendCancellableCoroutine { continuation ->
+        val call = commandHttpClient.newCall(request)
+        // Keep cancellation attached until the entire bounded body has been decoded.
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -153,14 +144,25 @@ class OkHttpQuestionChatHttpClient(
             }
 
             override fun onResponse(call: Call, response: Response) {
-                if (continuation.isCancelled) {
-                    response.close()
-                } else {
-                    continuation.resume(response)
+                try {
+                    val result = response.use {
+                        val body = it.body ?: throw QuestionChatTransportException("Missing Question Chat response body")
+                        val decoded = compatibilityGate.decodeHttpResponse(
+                            rawMessage = body.readUtf8Bounded(maxBytes),
+                            statusCode = it.code,
+                            responseProtocolVersion = it.header(POSTBOX_PROTOCOL_VERSION_HEADER),
+                            source = ProtocolMessageSource.QUESTION_CHAT_HTTP
+                        ) { raw -> raw }
+                        transform(it.code, decoded)
+                    }
+                    if (!continuation.isCancelled) continuation.resume(result)
+                } catch (error: Exception) {
+                    if (!continuation.isCancelled) continuation.resumeWithException(error)
                 }
             }
         })
     }
+
 }
 
 fun defaultQuestionChatHttpClient(): OkHttpClient = OkHttpClient.Builder()
@@ -192,7 +194,7 @@ internal fun parseSendResponse(body: JsonObject): QuestionChatCommandResult<Ques
         "accepted" -> QuestionChatCommandResult.Accepted(
             QuestionChatSendResponse(
                 clientCommandId = body.requiredString("clientCommandId"),
-                mode = body["mode"]?.jsonPrimitive?.contentOrNull?.let(QuestionChatSendMode::fromWire)
+                mode = QuestionChatSendMode.fromWire(body.requiredString("mode"))
             )
         )
         "unavailable" -> QuestionChatCommandResult.Unavailable(parseAvailabilityError(body.requiredObject("error")))
@@ -266,7 +268,7 @@ private fun parseModel(body: JsonObject): QuestionChatModel = QuestionChatModel(
     fallbackReason = body["fallbackReason"]?.jsonPrimitive?.contentOrNull
 )
 
-private fun parseAvailabilityError(body: JsonObject): QuestionChatAvailabilityError = QuestionChatAvailabilityError(
+internal fun parseAvailabilityError(body: JsonObject): QuestionChatAvailabilityError = QuestionChatAvailabilityError(
     code = QuestionChatAvailabilityCode.fromWire(body.requiredString("code")),
     message = body.requiredString("message"),
     retryAfterMs = body["retryAfterMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
@@ -310,7 +312,7 @@ internal fun parseJsonObject(value: String): JsonObject = try {
     throw QuestionChatTransportException("Malformed Question Chat JSON", error)
 }
 
-private fun okhttp3.ResponseBody.readUtf8Bounded(maxBytes: Int): String {
+internal fun okhttp3.ResponseBody.readUtf8Bounded(maxBytes: Int): String {
     val buffer = ByteArray(8192)
     val out = Buffer()
     var total = 0
