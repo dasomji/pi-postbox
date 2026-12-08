@@ -79,9 +79,11 @@ deadline: three missed advertised intervals close the old subscription and use t
 existing Chat reconnect/resync path. Unknown named events and malformed or foreign
 Question frames cannot extend it. Android also sends HTTP/2 pings every 15 seconds.
 A heartbeat is consumed inside the transport, never delivered as a runtime event:
-it cannot reset Android's reconnect budget early. The owner's existing 30-second
-healthy ONLINE timer still resets that budget; keepalives do not prove that the
-extension runtime has delivered output.
+it cannot reset Android's reconnect budget early. The owner's 60-second healthy
+ONLINE timer still resets that budget; it is longer than the 45-second silence
+bound, so a stream that connects and then goes silent exhausts the budget instead
+of reconnecting forever. Keepalives do not prove that the extension runtime has
+delivered output.
 
 Legacy servers send only an opening comment; that comment does not advertise
 periodic Chat keepalives. Without a heartbeat, 45 seconds of silence triggers a
@@ -92,7 +94,9 @@ This avoids repeated 45-second disconnects on idle legacy servers while bounding
 a silent half-open subscription even if health uses a different connection. A
 valid heartbeat immediately ends legacy grace and restores the 45-second bound.
 Closing/replacing a subscription cancels its watchdog and health probe; late
-results cannot change a new binding.
+results cannot change a new binding. Today this legacy path is defensive: Android
+0.6.4 requires protocol 0.1.13 exactly and refuses older servers before opening a
+Chat stream, and the web UI is always served by the same server build.
 
 Messages use `POST /api/requests/:requestId/chat/messages` with `{ "clientCommandId": "...", "message": "..." }`; Stop uses `POST /api/requests/:requestId/chat/stop` with the same bounded `clientCommandId` shape. The id makes retries idempotent. An accepted send returns `mode: "turn" | "steer"`; commands are rejected while the extension is offline rather than queued. This is a coordinated pre-release wire rename: server, extension, and browser ship together, and the former mode term is not accepted.
 

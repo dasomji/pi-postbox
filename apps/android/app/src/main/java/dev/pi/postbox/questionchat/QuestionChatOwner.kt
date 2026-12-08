@@ -415,7 +415,7 @@ open class QuestionChatOwner(
                                 mutableState.value = mutableState.value.copy(actionMessage = "Command outcome unknown. Retry or Discard.")
                             healthyStreamJob?.cancel()
                             healthyStreamJob = launchTracked {
-                                delay(30_000)
+                                delay(HEALTHY_STREAM_RESET_MS)
                                 reduceIfCurrentSynchronizeAttempt(key, expectedGeneration, attemptId) {
                                     if (mutableState.value.session?.connection == QuestionChatConnectionState.ONLINE) reconnectCount = 0
                                 }
@@ -977,3 +977,11 @@ internal fun applyQuestionChatEvent(snapshot: QuestionChatSnapshot, event: Quest
         sequence = event.sequence
     )
 }
+
+/**
+ * Sustained ONLINE time that resets the reconnect budget. It must exceed the
+ * stream silence bound ([dev.pi.postbox.protocol.StateStreamWatchdog.SILENCE_TIMEOUT_MS],
+ * 45 s), so a stream that connects and then goes silent is always cut by the
+ * watchdog before it can refill the budget and reconnect forever.
+ */
+internal const val HEALTHY_STREAM_RESET_MS = 60_000L
