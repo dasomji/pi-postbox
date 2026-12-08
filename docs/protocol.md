@@ -28,7 +28,7 @@ Current protocol payloads contain no top-level handoff `context`. Database start
 | `GET /api/requests/:requestId/chat` | Fetch the current normalized Question Chat snapshot. |
 | `POST /api/requests/:requestId/chat/messages` | Start an idle Question Chat turn or steer the active turn, using a stable browser command id. |
 | `POST /api/requests/:requestId/chat/stop` | Abort only the active Question Chat turn, using a stable browser command id. |
-| `GET /api/requests/:requestId/chat/events` | Stream normalized Question Chat lifecycle/message events plus transient online/offline transport state over SSE. |
+| `GET /api/requests/:requestId/chat/events` | Stream normalized Question Chat lifecycle/message events plus transient online/offline transport state over SSE; advertise and repeat a named heartbeat every 15 seconds. |
 | `POST /api/machines/:machineId/rename` | Persist dashboard-side machine alias. |
 | `POST /api/projects/:projectId/rename` | Persist dashboard-side project alias. |
 | `GET /api/history` | Recent terminal decision history. |
@@ -66,7 +66,33 @@ Android validates version-neutral evidence before invoking a version-specific de
 
 ## Question Chat browser and relay protocol
 
-The browser activates a fresh session with `POST /api/requests/:requestId/chat`. Activation and `GET /api/requests/:requestId/chat` return the initial normalized snapshot. The browser then subscribes to `GET /api/requests/:requestId/chat/events` for incremental lifecycle, message, tool, and online/offline transport events. The stream begins with a connection comment; it does not replay a private transcript, so clients resynchronize from a fresh snapshot if a runtime sequence has a gap.
+The browser activates a fresh session with `POST /api/requests/:requestId/chat`. Activation and `GET /api/requests/:requestId/chat` return the initial normalized snapshot. The browser then subscribes to `GET /api/requests/:requestId/chat/events` for incremental lifecycle, message, tool, and online/offline transport events. The stream begins with a connection comment followed immediately by a named `heartbeat`
+event with JSON `{ protocolVersion, intervalMs: 15000 }`, repeated every 15 seconds.
+The named event advertises heartbeat support separately from sequenced runtime and
+online/offline events. It carries no Question content or sequence. Older clients
+ignore it. The stream does not replay a private transcript, so clients open/buffer
+a new subscription and fetch a fresh snapshot on reconnect or a runtime sequence gap.
+
+Web and Android keep a watchdog per Chat subscription (and therefore per server
+binding). A valid heartbeat or matching Chat event renews the 45-second silence
+deadline: three missed advertised intervals close the old subscription and use the
+existing Chat reconnect/resync path. Unknown named events and malformed or foreign
+Question frames cannot extend it. Android also sends HTTP/2 pings every 15 seconds.
+A heartbeat is consumed inside the transport, never delivered as a runtime event:
+it cannot reset Android's reconnect budget early. The owner's existing 30-second
+healthy ONLINE timer still resets that budget; keepalives do not prove that the
+extension runtime has delivered output.
+
+Legacy servers send only an opening comment; that comment does not advertise
+periodic Chat keepalives. Without a heartbeat, 45 seconds of silence triggers a
+compatible `/healthz` probe with a four-second whole-response deadline, using the
+stream's own HTTP client on Android. Success grants a bounded three-minute grace
+period before reconnecting; subsequent Chat traffic cannot extend the grace.
+This avoids repeated 45-second disconnects on idle legacy servers while bounding
+a silent half-open subscription even if health uses a different connection. A
+valid heartbeat immediately ends legacy grace and restores the 45-second bound.
+Closing/replacing a subscription cancels its watchdog and health probe; late
+results cannot change a new binding.
 
 Messages use `POST /api/requests/:requestId/chat/messages` with `{ "clientCommandId": "...", "message": "..." }`; Stop uses `POST /api/requests/:requestId/chat/stop` with the same bounded `clientCommandId` shape. The id makes retries idempotent. An accepted send returns `mode: "turn" | "steer"`; commands are rejected while the extension is offline rather than queued. This is a coordinated pre-release wire rename: server, extension, and browser ship together, and the former mode term is not accepted.
 

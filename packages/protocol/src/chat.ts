@@ -7,6 +7,14 @@ const REQUEST_ID_MAX = 200;
 const PATH_MAX = 4_000;
 const SHORT_TEXT_MAX = 2_000;
 const ERROR_MESSAGE_MAX = 8_000;
+// A named SSE event outside the sequenced runtime/transport message union. Its
+// presence advertises liveness support; legacy servers only send an opening comment.
+export const QUESTION_CHAT_HEARTBEAT_INTERVAL_MS = 15_000;
+export const QuestionChatHeartbeatSchema = z.object({
+  protocolVersion: z.literal(PROTOCOL_VERSION),
+  intervalMs: z.literal(QUESTION_CHAT_HEARTBEAT_INTERVAL_MS)
+});
+
 export const QUESTION_CHAT_COMMAND_ID_MAX = 128;
 export const QUESTION_CHAT_RETRY_AFTER_MS_MAX = 3_600_000;
 export const QUESTION_CHAT_USER_TEXT_MAX = 8_000;

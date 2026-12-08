@@ -52,7 +52,23 @@ cancellable bounded I/O. `QuestionChatOwner.kt` alone owns selected-question
 bootstrap, snapshot/event sequencing, reconnect and stale-generation rejection.
 Open/buffer SSE before fetching the authoritative snapshot; reconnect must take a
 new snapshot before applying events. Keep this separate from the dashboard state
-stream. Backgrounding closes stream/bootstrap/reconnect work; an already-dispatched
+stream. Chat reuses the state stream's monotonic watchdog per subscription: the
+initial named `heartbeat` advertises a 15-second interval, and valid heartbeats or
+matching Chat events renew the 45-second deadline. Timeout cancels only that
+binding's call and follows the owner's existing backoff and fresh snapshot path.
+Heartbeats are consumed by the transport and never count as a live runtime event
+for reconnect-budget reset; the owner's existing 30-second healthy ONLINE reset
+still applies. The Chat HTTP client sends HTTP/2 pings every 15 seconds.
+
+The legacy Chat opening comment is not a periodic keepalive advertisement. Without
+a named heartbeat, silence triggers a four-second compatible health probe and
+at most three minutes of grace before reconnecting, as on the state stream.
+Traffic cannot extend that grace. A heartbeat restores the normal silence bound.
+Close, pause, replacement and disposal cancel the probe/watchdog along with the
+stream. `QuestionChatLivenessTest` covers transport silence, cancellation,
+legacy fallback, per-server isolation and owner reconnect/resync with virtual time.
+
+Backgrounding closes stream/bootstrap/reconnect work; an already-dispatched
 command may finish within its 70-second deadline while paused. Terminal resolution,
 key replacement and disposal cancel it and reject stale ACKs.
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   QUESTION_CHAT_STARTERS,
+  QuestionChatHeartbeatSchema,
   QUESTION_CHAT_RETRY_AFTER_MS_MAX,
   QUESTION_CHAT_TOOL_DETAILS_MAX,
   QuestionChatActivationResponseSchema,
@@ -19,6 +20,13 @@ import { ExtensionClientMessageSchema, ExtensionServerMessageSchema } from "./ws
 import { PROTOCOL_VERSION } from "./health.js";
 
 describe("Question Chat activation protocol", () => {
+  it("advertises the fixed heartbeat interval outside sequenced Chat events", () => {
+    const heartbeat = { protocolVersion: PROTOCOL_VERSION, intervalMs: 15_000 };
+    expect(QuestionChatHeartbeatSchema.parse(heartbeat)).toEqual(heartbeat);
+    expect(QuestionChatHeartbeatSchema.safeParse({ ...heartbeat, intervalMs: 0 }).success).toBe(false);
+    expect(QuestionChatHeartbeatSchema.safeParse({ intervalMs: 15_000 }).success).toBe(false);
+    expect(QuestionChatStreamEventSchema.safeParse(heartbeat).success).toBe(false);
+  });
   it("correlates separately defined Postbox proposal commands by command and Question", () => {
     expect(
       ExtensionClientMessageSchema.parse({

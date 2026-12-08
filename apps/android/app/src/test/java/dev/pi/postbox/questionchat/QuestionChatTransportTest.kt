@@ -307,6 +307,8 @@ class QuestionChatTransportTest {
         val startedEvent = chatEventJson(type = "message.started")
         val streamBody = buildString {
             append(": question-chat-connected\r\n\r\n")
+            append("event: heartbeat\ndata: {\"protocolVersion\":\"${GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION}\",\"intervalMs\":15000}\n\n")
+            append("event: future\ndata: {}\n\n")
             append("data: ")
             append(startedEvent)
             append("\n\n")
@@ -335,6 +337,7 @@ class QuestionChatTransportTest {
                 ((it.event as QuestionChatStreamEvent.Event).payload as? QuestionChatEvent.AssistantTextDelta)?.text == "안녕하세요 🌍"
         })
         assertTrue(facts.last() is QuestionChatEventTransportFact.EndOfStream)
+        assertEquals(4, facts.size) // Open, two runtime events, EOF; heartbeat is transport-only.
         val request = server.takeRequest(1, TimeUnit.SECONDS) ?: error("Expected SSE request")
         assertEquals("/api/requests/ask-1/chat/events", request.path)
         assertEquals("text/event-stream", request.getHeader("Accept"))

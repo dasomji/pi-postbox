@@ -58,6 +58,10 @@ class GeneratedProtocolConformanceTest {
         fixtures.requiredArray("states").forEach { value ->
             gate.decodeVersioned(value.toString(), ProtocolMessageSource.STATE_HTTP, PostboxProtocolJson::decodeStateSnapshot)
         }
+        gate.decodeVersioned(fixtures.requiredObject("questionChatHeartbeat").toString(), ProtocolMessageSource.QUESTION_CHAT_STREAM) { raw ->
+            assertEquals(GeneratedPostboxProtocolContract.QUESTION_CHAT_HEARTBEAT_INTERVAL_MS.toString(),
+                parseJsonObject(raw)["intervalMs"]?.jsonPrimitive?.content)
+        }
         fixtures.requiredArray("questionChatHttp").forEach { value ->
             val fixture = value.jsonObject
             val kind = fixture.requiredString("kind")

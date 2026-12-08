@@ -1,5 +1,6 @@
 import type { SettingsStore } from "../services/settingsStore.js";
 import {
+  QUESTION_CHAT_HEARTBEAT_INTERVAL_MS,
   AskAnswerPayloadSchema,
   AskCancelPayloadSchema,
   AskStatusSchema,
@@ -163,12 +164,23 @@ export async function registerRequestRoutes(
       "X-Accel-Buffering": "no"
     });
     reply.raw.write(": question-chat-connected\n\n");
+    const sendHeartbeat = () => {
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        reply.raw.write(`event: heartbeat\ndata: ${JSON.stringify(withProtocolVersion({ intervalMs: QUESTION_CHAT_HEARTBEAT_INTERVAL_MS }))}\n\n`);
+      }
+    };
+    sendHeartbeat();
+    const keepAlive = setInterval(sendHeartbeat, QUESTION_CHAT_HEARTBEAT_INTERVAL_MS);
+    keepAlive.unref?.();
     const unsubscribe = questionChat!.relay.subscribe(state.snapshot!.requestId, (event) => {
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
         reply.raw.write(`data: ${JSON.stringify(withProtocolVersion(event as unknown as Record<string, unknown>))}\n\n`);
       }
     });
-    trackConnection(reply.raw, unsubscribe);
+    trackConnection(reply.raw, () => {
+      clearInterval(keepAlive);
+      unsubscribe();
+    });
   });
 }
 
