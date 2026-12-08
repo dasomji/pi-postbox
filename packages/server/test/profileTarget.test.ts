@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- metadata and victim paths are created under mkdtemp.
 import { PROTOCOL_VERSION, ServerProfileMetadataRecordSchema } from "@pi-postbox/protocol";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- only the temporary PI_POSTBOX_CONFIG_PATH is read; cwd is passed to mocked sessions.
 import {
   PROTOCOL_VERSION,
   SERVER_PROFILE_METADATA_VERSION,

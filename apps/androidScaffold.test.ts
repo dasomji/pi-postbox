@@ -1,3 +1,4 @@
+// postbox:reads-repository
 import { parseNpmPackOutput } from "../scripts/npm-pack-output.mjs";
 import { execFile } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";

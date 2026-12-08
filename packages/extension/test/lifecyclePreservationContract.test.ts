@@ -1,3 +1,4 @@
+// postbox:reads-repository
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { createPostboxNavigationGuard } from "../src/index.js";

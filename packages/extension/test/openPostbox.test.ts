@@ -1,3 +1,4 @@
+// postbox:reads-fixtures-only -- filesystem existence checks are mocked.
 import {
   PROTOCOL_VERSION,
   SERVER_PROFILE_METADATA_VERSION,
