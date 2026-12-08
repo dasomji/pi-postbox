@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
 import type { AskCreatePayload, AskResult, ExtensionServerMessage, SessionRegisterPayload } from "@pi-postbox/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PostboxClient } from "../src/client/PostboxClient.js";
 import { registerPostboxFallbackCommands } from "../src/commands/localFallback.js";
+
+const { version: packageVersion } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const registration: SessionRegisterPayload = {
   machine: { machineId: "machine-1", hostname: "workstation" },
@@ -85,7 +88,7 @@ function selectedTarget(url: string, role: "dev" | "production" = "dev", instanc
       source: "profile-metadata" as const,
       url,
       profile,
-      version: "0.1.3",
+      version: packageVersion,
       protocolVersion: "0.1.3",
       instanceId,
       buildId: "test-build",

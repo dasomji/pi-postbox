@@ -8,6 +8,7 @@ import {
   discriminatorValues,
   listProtocolSourceModules,
   readServerPackageVersion,
+  serverContractIdentity,
 } from "./android-contract-inputs.mjs";
 
 const root = resolve(import.meta.dirname, "..");
@@ -181,8 +182,7 @@ const serverVersion = await readServerPackageVersion(root);
 const health = {
   ok: true,
   service: "pi-postbox",
-  version: serverVersion,
-  buildId: `${serverVersion}+contract`,
+  ...serverContractIdentity(serverVersion),
   protocolVersion: PROTOCOL_VERSION,
   profile: { kind: "production", id: "production" },
   uptimeMs: 123,

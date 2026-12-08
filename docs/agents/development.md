@@ -48,9 +48,20 @@ run `npm run build`, restart the checkout process and refresh the browser.
 Vite provides source HMR, but backend/extension/protocol changes still need their
 build/restart steps. `npm run typecheck` is `tsc -b` and writes build output.
 
-Every repository change bumps the project version in that same change. Keep root,
+Bump the project version once per PR relative to its base branch. Bump again only
+if the previous version was already published or handed over for testing. Keep root,
 all workspace manifests and lock metadata synchronized; never reuse a version for
-different states. Application version and protocol version are separate identities.
+different repository states. Application version and protocol
+version are separate identities.
+
+Use `npm run version:set <x.y.z>` to update manifests, internal workspace pins,
+lockfile version fields, current app-version documentation and the Android contract
+fixture health identity without running npm install. Preview with
+`npm run version:set -- <x.y.z> --dry-run`. The command accepts release semver only;
+reuse/backwards changes require an explicit `--force` override, which is not
+permission to reuse a published or handed-over version. `npm run version:check`
+checks synchronization and rejects literal versioned build IDs in tests; lint runs
+it too. Protocol changes still require full contract regeneration.
 `packages/server/src/runtimeIdentity.ts` fingerprints executable content; do not
 replace it with a static checkout identifier.
 

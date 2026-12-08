@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
 import { PROTOCOL_VERSION, type AskCreatePayload, type AskResult, type ExtensionServerMessage, type SessionRegisterPayload } from "@pi-postbox/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PostboxClient } from "../src/client/PostboxClient.js";
 import { formatPostboxStatusSnapshot } from "../src/status.js";
+
+const { version: packageVersion } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const registration: SessionRegisterPayload = {
   machine: { machineId: "machine-1", hostname: "workstation" },
@@ -97,7 +100,7 @@ function selectedTarget(url: string, role: "dev" | "production" = "dev", instanc
       source: "profile-metadata" as const,
       url,
       profile,
-      version: "0.1.3",
+      version: packageVersion,
       protocolVersion: PROTOCOL_VERSION,
       instanceId,
       buildId: "test-build",
@@ -719,10 +722,10 @@ describe("PostboxClient pending ask resilience", () => {
       targetSource: "active-local",
       targetProfile: { kind: "development", id: "development:0123456789abcdef" },
       targetIdentity: {
-        version: "0.1.3",
+        version: packageVersion,
         protocolVersion: PROTOCOL_VERSION,
         instanceId: "dev-instance",
-        buildId: "0.1.3+sha256.0123456789abcdef"
+        buildId: `${packageVersion}+sha256.0123456789abcdef`
       },
       inspectTailscale
     });
@@ -744,10 +747,10 @@ describe("PostboxClient pending ask resilience", () => {
       },
       remoteConfig: `export PI_POSTBOX_URL=${TAILNET_POSTBOX_URL}`,
       server: {
-        version: "0.1.3",
+        version: packageVersion,
         protocolVersion: PROTOCOL_VERSION,
         instanceId: "dev-instance",
-        buildId: "0.1.3+sha256.0123456789abcdef"
+        buildId: `${packageVersion}+sha256.0123456789abcdef`
       },
       autostart: { enabled: true, startedByThisSession: true },
       tailscale: {
@@ -757,7 +760,7 @@ describe("PostboxClient pending ask resilience", () => {
       }
     });
     expect(snapshot.diagnostics).toContain("tailscale:served:Tailscale Serve points at this Postbox instance.");
-    expect(formatPostboxStatusSnapshot(snapshot)).toContain("Build: 0.1.3+sha256.0123456789abcdef");
+    expect(formatPostboxStatusSnapshot(snapshot)).toContain(`Build: ${packageVersion}+sha256.0123456789abcdef`);
     client.stop();
   });
 
@@ -961,7 +964,7 @@ describe("PostboxClient pending ask resilience", () => {
     const client = createClient({
       serverUrl: url,
       targetIdentity: {
-        version: "0.1.3",
+        version: packageVersion,
         protocolVersion: PROTOCOL_VERSION,
         instanceId: "old-instance",
         buildId: "old-build"
