@@ -27,6 +27,20 @@ Notifications and prefetch caches must preserve peers when reconciling one serve
 An emulator uses `10.0.2.2` for the host; a real device needs its reachable Tailnet
 HTTPS URL. Loopback health is not proof of phone reachability.
 
+Each dashboard state subscription owns a monotonic 45-second liveness watchdog.
+Both compatible `state` events and named `heartbeat` events reset activity; comments
+and unknown events do not. Heartbeats cannot extend the initial-state deadline.
+On silence after state but before any heartbeat, probe `/healthz` with a four-second
+whole-response deadline. A healthy compatible response disarms the watchdog for
+that legacy subscription; a later heartbeat re-arms it. Health/protocol versions
+alone do not advertise heartbeat support. Timeout cancels only that server's OkHttp
+call and follows its reconnect path: Submit/Cancel stay disabled for that server,
+its pending Questions/drafts stay visible, and peers remain usable. Close/restart
+must cancel both watchdog and probe; late probes cannot change a new subscription.
+`StateStreamLivenessTest` uses virtual time, an injected monotonic clock and
+suspendable stream I/O, with no socket/port ordering or wall-clock sleeps. Subscribe
+to replay=1 status flows before `start()` using `CoroutineStart.UNDISPATCHED`.
+
 `questionchat/QuestionChatHttpClient.kt` and `QuestionChatEventTransport.kt` own
 cancellable bounded I/O. `QuestionChatOwner.kt` alone owns selected-question
 bootstrap, snapshot/event sequencing, reconnect and stale-generation rejection.

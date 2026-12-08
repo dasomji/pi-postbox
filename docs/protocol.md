@@ -39,14 +39,16 @@ Dynamic `/api/*` responses declare `Cache-Control: no-store`. Eligible non-strea
 The state stream's `heartbeat` is a transport liveness event with only
 `protocolVersion` in its JSON data. It does not change Question state. Clients
 ignore unknown named events; older web and Android clients keep consuming `state`
-without parsing heartbeats. After observing heartbeats, the web client treats 45
+without parsing heartbeats. After observing heartbeats, the web and Android clients treat 45
 seconds without a `state` or `heartbeat` event as a stream failure, closes that
-subscription and uses the normal health/snapshot recovery path. If state arrived
+subscription and use the normal reconnect/snapshot recovery path. Android tracks
+activity with a monotonic clock, independently for each configured server. If state arrived
 but no heartbeat has been observed, the client first probes health with a four-second
 deadline. A healthy response identifies a legacy comment-only server and disarms
 inactivity detection for that subscription. A later heartbeat re-enables it. The
 initial state must still arrive within 45 seconds, even if heartbeats arrive first.
-An outage retains pending Questions and answer drafts while disabling delivery until fresh compatible state returns. This additive
+An outage retains pending Questions and answer drafts while disabling delivery for
+the affected server until fresh compatible state returns; connected peers remain usable. This additive
 transport event does not change the snapshot schemas or generated Android contract.
 
 Every `/healthz` and `/api/*` response carries `X-Postbox-Protocol-Version`. Every Android-facing JSON, state SSE, Question Chat SSE, and FCM envelope also carries required top-level `protocolVersion` evidence. Android sends `X-Postbox-Client-Protocol-Version` on every request. A present client version that is not exactly equal to the server protocol receives a versioned `426 Upgrade Required` response before route logic or any state-changing command executes; the header may be absent only for browser and legacy clients during migration.

@@ -3,17 +3,20 @@ package dev.pi.postbox.protocol
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -31,13 +34,30 @@ sealed class PostboxStateStreamStatus {
     data class IncompatibleProtocol(val mismatch: ProtocolMismatch) : PostboxStateStreamStatus()
 }
 
-class OkHttpPostboxStateStream(
+class OkHttpPostboxStateStream internal constructor(
     baseUrl: String,
-    private val client: OkHttpClient = defaultStateStreamHttpClient(),
-    private val reconnectDelayMs: Long = 1_000L,
-    private val compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate(),
-    dispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val newCall: (Request) -> StateStreamCall,
+    private val reconnectDelayMs: Long,
+    private val compatibilityGate: ProtocolCompatibilityGate,
+    dispatcher: CoroutineDispatcher,
+    private val monotonicTimeMs: () -> Long,
+    private val probeHealth: suspend () -> Unit
 ) : PostboxStateStream {
+    constructor(
+        baseUrl: String,
+        client: OkHttpClient = defaultStateStreamHttpClient(),
+        reconnectDelayMs: Long = 1_000L,
+        compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate(),
+        dispatcher: CoroutineDispatcher = Dispatchers.IO,
+        monotonicTimeMs: () -> Long = { TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) }
+    ) : this(
+        baseUrl, { OkHttpStateStreamCall(client, it) }, reconnectDelayMs, compatibilityGate,
+        dispatcher, monotonicTimeMs,
+        probeHealth = {
+            val health = OkHttpPostboxProtocolClient(baseUrl, compatibilityGate = compatibilityGate).fetchHealth()
+            if (!health.ok || health.service != "pi-postbox") throw IOException("Invalid Postbox health")
+        }
+    )
     private val eventsUrl: HttpUrl = baseUrl.toPostboxBaseUrl().withPathSegments(listOf("api", "state", "events"))
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val mutableStates = MutableSharedFlow<PostboxStateStreamStatus>(
@@ -47,7 +67,7 @@ class OkHttpPostboxStateStream(
     private val lifecycleLock = Any()
     private var streamJob: Job? = null
     @Volatile private var closed = false
-    @Volatile private var currentCall: Call? = null
+    @Volatile private var currentCall: StateStreamCall? = null
     @Volatile private var latestStatus: PostboxStateStreamStatus = PostboxStateStreamStatus.Connecting
 
     override val states: SharedFlow<PostboxStateStreamStatus> = mutableStates
@@ -69,6 +89,7 @@ class OkHttpPostboxStateStream(
                     )
 
                     val result = openAndConsumeEvents()
+                    currentCoroutineContext().ensureActive()
                     latestState = result.latestState ?: latestState
 
                     if (result.mismatch != null) {
@@ -90,7 +111,7 @@ class OkHttpPostboxStateStream(
     }
 
     override fun close() {
-        val callToCancel: Call?
+        val callToCancel: StateStreamCall?
         val jobToCancel: Job?
         synchronized(lifecycleLock) {
             closed = true
@@ -115,7 +136,7 @@ class OkHttpPostboxStateStream(
         mutableStates.tryEmit(status)
     }
 
-    private fun openAndConsumeEvents(): StreamReadResult {
+    private suspend fun openAndConsumeEvents(): StreamReadResult = coroutineScope {
         val request = Request.Builder()
             .url(eventsUrl)
             .header("Accept", "text/event-stream")
@@ -123,38 +144,48 @@ class OkHttpPostboxStateStream(
             .get()
             .build()
 
-        val call = client.newCall(request)
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val call = newCall(request)
         synchronized(lifecycleLock) {
-            if (closed) {
+            if (closed || !context.isActive) {
                 call.cancel()
-                return StreamReadResult(reason = "closed")
+                return@coroutineScope StreamReadResult(reason = "closed")
             }
             currentCall = call
         }
-        return try {
+        var latestState: StateSnapshot? = null
+        val timedOut = AtomicBoolean(false)
+        val watchdog = StateStreamWatchdog(this, monotonicTimeMs, probeHealth) {
+            timedOut.set(true)
+            call.cancel()
+        }
+        try {
             call.execute().use { response ->
+                currentCoroutineContext().ensureActive()
                 try {
                     compatibilityGate.requireCompatibleHttpResponse(
                         statusCode = response.code,
                         rawMessage = "",
-                        responseProtocolVersion = response.header(POSTBOX_PROTOCOL_VERSION_HEADER),
+                        responseProtocolVersion = response.protocolVersion,
                         source = ProtocolMessageSource.STATE_STREAM
                     )
                 } catch (error: PostboxProtocolMismatchException) {
-                    return StreamReadResult(reason = error.message.orEmpty(), mismatch = error.mismatch)
+                    return@coroutineScope StreamReadResult(reason = error.message.orEmpty(), mismatch = error.mismatch)
                 }
-                if (!response.isSuccessful) {
-                    return StreamReadResult(reason = "HTTP ${response.code}")
+                if (response.code !in 200..299) {
+                    return@coroutineScope StreamReadResult(reason = "HTTP ${response.code}")
                 }
 
-                val body = response.body ?: return StreamReadResult(reason = "Missing event stream body")
-                val source = body.source()
                 var eventName: String? = null
                 val dataLines = mutableListOf<String>()
-                var latestState: StateSnapshot? = null
 
                 fun dispatchEvent() {
-                    if (dataLines.isEmpty()) return
+                    if (dataLines.isEmpty()) {
+                        eventName = null
+                        return
+                    }
+                    if (eventName == "heartbeat") watchdog.onHeartbeat()
                     if (eventName == null || eventName == "state") {
                         val stateJson = dataLines.joinToString(separator = "\n")
                         val decoded = runCatching {
@@ -163,6 +194,7 @@ class OkHttpPostboxStateStream(
                             }
                         }
                         decoded.onSuccess { snapshot ->
+                            watchdog.onState()
                             latestState = snapshot
                             emitStatus(PostboxStateStreamStatus.Connected(snapshot))
                         }.onFailure { error ->
@@ -179,8 +211,9 @@ class OkHttpPostboxStateStream(
                     dataLines.clear()
                 }
 
-                while (!closed && !call.isCanceled()) {
-                    val line = source.readUtf8Line() ?: break
+                while (!closed) {
+                    val line = response.readLine() ?: break
+                    currentCoroutineContext().ensureActive()
                     when {
                         line.isEmpty() -> dispatchEvent()
                         line.startsWith(":") -> Unit
@@ -188,22 +221,27 @@ class OkHttpPostboxStateStream(
                         line.startsWith("data:") -> dataLines += line.removePrefix("data:").trimStart()
                     }
                 }
+                currentCoroutineContext().ensureActive()
                 try {
                     dispatchEvent()
                 } catch (error: PostboxProtocolMismatchException) {
-                    return StreamReadResult(latestState = latestState, reason = error.message.orEmpty(), mismatch = error.mismatch)
+                    return@coroutineScope StreamReadResult(latestState = latestState, reason = error.message.orEmpty(), mismatch = error.mismatch)
                 }
 
                 StreamReadResult(
                     latestState = latestState,
-                    reason = if (closed) "closed" else "Event stream ended"
+                    reason = if (closed) "closed" else if (timedOut.get()) "Live updates timed out; reconnecting" else "Event stream ended"
                 )
             }
         } catch (exception: PostboxProtocolMismatchException) {
-            StreamReadResult(reason = exception.message.orEmpty(), mismatch = exception.mismatch)
+            StreamReadResult(latestState = latestState, reason = exception.message.orEmpty(), mismatch = exception.mismatch)
         } catch (exception: IOException) {
-            StreamReadResult(reason = exception.message ?: exception::class.java.simpleName)
+            StreamReadResult(
+                latestState = latestState,
+                reason = if (timedOut.get()) "Live updates timed out; reconnecting" else exception.message ?: exception::class.java.simpleName
+            )
         } finally {
+            watchdog.close()
             synchronized(lifecycleLock) {
                 if (currentCall === call) currentCall = null
             }

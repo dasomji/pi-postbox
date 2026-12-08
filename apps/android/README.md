@@ -160,3 +160,9 @@ Use the [glossary](../../GLOSSARY.md), [development guide](../../docs/agents/dev
 [Android gotchas](../../docs/agents/android.md) and [verification contract](../../docs/agents/verify.md).
 Android versionName/versionCode come from `app/build.gradle.kts`; the shared
 protocol package owns compatibility. The npm package version is independent.
+
+The dashboard stream detects 45 seconds without state or named SSE heartbeats and
+reconnects that server independently. A bounded health probe preserves legacy
+servers that send only keepalive comments. During reconnect, pending Questions and
+answer drafts remain visible, while Submit/Cancel wait for fresh compatible state;
+other servers remain usable. See the [stream contract](../../docs/protocol.md).
