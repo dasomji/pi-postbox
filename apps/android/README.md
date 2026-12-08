@@ -51,7 +51,7 @@ https://postbox.your-tailnet.ts.net/
 
 The app verifies the server with `GET /healthz` before saving the URL. Keep the existing Tailnet-private trust model: do not expose the Postbox server publicly for this prototype.
 
-Android 0.6.4 (build 21) supports Postbox protocol 0.1.13 exactly. The app displays this identity before and after connection, rechecks saved endpoints, and blocks state, Answer, cancel, refresh, Question Chat, and push registration when the active endpoint reports missing or different protocol evidence. Regenerate the shared contract with `npm run generate:android-protocol-contract`; CI uses `npm run check:android-protocol-contract` plus Android unit/lint/assembly gates to reject drift.
+Android 0.6.5 (build 22) supports Postbox protocol 0.1.13 exactly. The app displays this identity before and after connection, rechecks saved endpoints, and blocks state, Answer, cancel, refresh, Question Chat, and push registration when the active endpoint reports missing or different protocol evidence. Regenerate the shared contract with `npm run generate:android-protocol-contract`; CI uses `npm run check:android-protocol-contract` plus Android unit/lint/assembly gates to reject drift.
 
 ## Multiple servers and offline decisions
 
@@ -83,6 +83,25 @@ The Question stays pending, its draft stays editable, and a fresh connected stat
 re-enables decisions. Another server can continue receiving answers during the outage.
 Question Chat and image requests always use the selected Question's source server.
 Chat transcripts and composers remain in memory only. Native History is still pending.
+
+## Reviewing an option suggested in Question Chat
+
+**View in Question** returns to the answer form without changing your selected
+values or Note. Android waits up to 10 seconds for the suggested option's exact
+value in Question state. It never creates an option from Chat output. If the
+option is delayed, the form shows syncing status; after the deadline, use
+**Refresh and retry** to fetch Question state and try again. A late update does
+not move focus until you retry; the status tells you when the option has arrived.
+Tapping **View in Question** again after timeout also retries.
+
+When the option is available, Android has three seconds to scroll to it and focus
+it once; an unclaimed target expires and offers retry. Returning to the Chat tab
+cancels review. Scrolling yourself interrupts the jump and consumes the review
+intent without taking focus. A focused option is highlighted for two seconds with “Ready to review. No answer submitted.” You still choose
+an option and submit through the ordinary Question form. The full description,
+impact and **Suggested in Chat** badge come from Question state. Switching
+Questions or servers, resolving the Question or ending the app process discards the
+review target. Your human answer draft follows its normal secure storage rules.
 
 ## Emulator localhost fallback
 

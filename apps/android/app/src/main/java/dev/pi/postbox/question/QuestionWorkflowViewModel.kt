@@ -37,9 +37,11 @@ import dev.pi.postbox.questionchat.QuestionChatWorkspaceTab
 import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import dev.pi.postbox.questionchat.SuggestedOptionReviewPhase
+import dev.pi.postbox.questionchat.SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS
 
 private const val DRAFT_PERSISTENCE_ERROR_MESSAGE =
     "Secure storage failed. Your draft is kept only in this app session and will not survive an app restart."
@@ -58,6 +60,7 @@ class QuestionWorkflowViewModel(
     private val recoverProtocolMismatch: Boolean = false,
     private val onAnswerSubmitted: (String) -> Unit = {},
     private val prefetchedSnapshotProvider: (String) -> StateSnapshot? = { PrefetchedStateSnapshotCache.freshSnapshotFor(it) },
+    private val reviewMonotonicMillis: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val questionChatOwner: QuestionChatOwner = QuestionChatOwner(
         httpClient = OkHttpQuestionChatHttpClient(baseUrl),
         eventTransport = OkHttpQuestionChatEventTransport(baseUrl),
@@ -86,6 +89,7 @@ class QuestionWorkflowViewModel(
     private var started = false
     private var questionChatForeground = false
     private val questionChatShell = QuestionChatWorkspaceShell()
+    private var suggestedOptionReviewJob: Job? = null
     private var questionChatActivationRequested = false
     private var hasAuthoritativeSnapshot = false
     @Volatile private var observationActive = false
@@ -122,7 +126,9 @@ class QuestionWorkflowViewModel(
             applySnapshot(snapshot = prefetched, previousVisible = state.visibleQuestion)
         }
 
-        streamJob = coroutineScope.launch(context = Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        // Stay on the owner's dispatcher (Main in production), including resumed SSE
+        // delivery, so reconciliation and UI claims share one thread.
+        streamJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
             stateStream.states.collect { status -> handleStreamStatus(status) }
         }
         stateStream.start()
@@ -171,6 +177,13 @@ class QuestionWorkflowViewModel(
 
     fun setQuestionChatForeground(foreground: Boolean) {
         questionChatForeground = foreground
+        // The unified inbox keeps per-server owners alive when another server is selected.
+        // Leaving this Question must still release its one-shot review intent.
+        if (!foreground) {
+            suggestedOptionReviewJob?.cancel()
+            questionChatShell.cancelSuggestedOptionReview()
+        }
+        updateQuestionChatState()
         questionChatOwner.dispatch(QuestionChatIntent.SetForeground(foreground))
     }
 
@@ -226,19 +239,42 @@ class QuestionWorkflowViewModel(
         questionChatOwner.dispatch(QuestionChatIntent.Stop)
     }
 
-    fun reviewQuestionChatSuggestion(optionValue: String) {
+    fun reviewQuestionChatSuggestion(optionValue: String, expectedKey: QuestionChatBindingKey? = questionChatShell.state.key) {
         val visible = state.visibleQuestion ?: return
-        if (visible.options.any { it.value == optionValue }) {
-            questionChatShell.reviewSuggestedOption(optionValue)
-            state = state.copy(
-                visibleQuestion = visible.copy(
-                    submissionError = null
-                )
-            )
-        } else {
-            questionChatShell.selectTab(QuestionChatWorkspaceTab.QUESTION)
+        if (state.protocolMismatch != null || expectedKey == null || expectedKey != questionChatShell.state.key ||
+            visible.terminalState != null || visible.availableActions.isEmpty()) return
+        updateQuestionChatState() // Expire elapsed intent before classifying a repeat tap.
+        val current = questionChatShell.state.suggestedOptionReview
+        if (current?.optionValue == optionValue && current.phase == SuggestedOptionReviewPhase.TIMED_OUT) {
+            retryQuestionChatSuggestionReview(current)
+            return
         }
+        questionChatShell.reviewSuggestedOption(optionValue, reviewMonotonicMillis())
         updateQuestionChatState()
+    }
+
+    fun consumeQuestionChatSuggestionReview(review: QuestionChatSuggestedOptionReview): Boolean {
+        val consumed = questionChatShell.consumeSuggestedOption(review, reviewMonotonicMillis())
+        updateQuestionChatState()
+        return consumed
+    }
+
+    fun retryQuestionChatSuggestionReview(review: QuestionChatSuggestedOptionReview) {
+        if (state.protocolMismatch != null || questionChatShell.state.key != review.key ||
+            questionChatShell.state.suggestedOptionReview != review || review.phase != SuggestedOptionReviewPhase.TIMED_OUT) return
+        questionChatShell.reviewSuggestedOption(review.optionValue, reviewMonotonicMillis(), retry = true)
+        updateQuestionChatState()
+        refreshQuestions()
+    }
+
+    private fun scheduleSuggestedOptionReviewTimeout() {
+        suggestedOptionReviewJob?.cancel()
+        val review = questionChatShell.state.suggestedOptionReview ?: return
+        if (review.phase == SuggestedOptionReviewPhase.TIMED_OUT) return
+        suggestedOptionReviewJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            delay((review.expiresAtElapsedMillis - reviewMonotonicMillis()).coerceIn(0L, SUGGESTED_OPTION_REVIEW_TIMEOUT_MILLIS))
+            if (questionChatShell.state.suggestedOptionReview == review) updateQuestionChatState()
+        }
     }
 
     fun refreshQuestions() {
@@ -574,6 +610,9 @@ class QuestionWorkflowViewModel(
 
     fun dispose() {
         questionChatObservationJob.cancel()
+        suggestedOptionReviewJob?.cancel()
+        questionChatShell.bind(null)
+        state = state.copy(questionChat = null)
         close()
         questionChatOwner.close()
     }
@@ -656,6 +695,8 @@ class QuestionWorkflowViewModel(
     }
 
     private fun hardBlockForMismatch(mismatch: ProtocolMismatch) {
+        suggestedOptionReviewJob?.cancel()
+        questionChatShell.bind(null)
         val alreadyBlocked = state.protocolMismatch != null
         if (!alreadyBlocked && !recoverProtocolMismatch) {
             observationActive = false
@@ -950,6 +991,7 @@ class QuestionWorkflowViewModel(
             ?.let { QuestionChatBindingKey(state.baseUrl, it.requestId) }
         val previousKey = questionChatOwner.state.value.key
         if (questionChatShell.state.key != key) {
+            suggestedOptionReviewJob?.cancel()
             questionChatActivationRequested = false
         }
         if (previousKey != null && previousKey != key && questionChatShouldBecomeTerminal(previousKey)) {
@@ -981,10 +1023,13 @@ class QuestionWorkflowViewModel(
                 questionChatShell.onRecoveredRuntimeDiscovered()
             }
         }
-        val shellState = questionChatShell.state
-        val suggestedOptionReview = shellState.suggestedOptionReview?.takeIf { review ->
-            state.visibleQuestion?.options?.any { option -> option.value == review.optionValue } == true
+        if (questionChatShell.state.suggestedOptionReview != null) {
+            questionChatShell.reconcileSuggestedOption(
+                state.visibleQuestion?.options?.map { it.value }.orEmpty(), reviewMonotonicMillis()
+            )
         }
+        val shellState = questionChatShell.state
+        val suggestedOptionReview = shellState.suggestedOptionReview
         state = state.copy(
             questionChat = shellState.key?.let { key ->
                 QuestionChatWorkflowUiState(
@@ -997,6 +1042,8 @@ class QuestionWorkflowViewModel(
                 )
             }
         )
+        // Both convergence and unclaimed READY intent use absolute elapsed deadlines.
+        scheduleSuggestedOptionReviewTimeout()
     }
 }
 

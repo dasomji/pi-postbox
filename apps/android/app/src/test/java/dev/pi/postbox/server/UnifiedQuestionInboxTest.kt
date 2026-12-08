@@ -218,5 +218,5 @@ private class TestStream : PostboxStateStream {
     var starts = 0
     override fun start() { starts++; active++; maximumActive = maxOf(maximumActive, active) }
     override fun close() { active = 0 }
-    suspend fun emit(status: PostboxStateStreamStatus) { updates.emit(status) }
+    suspend fun emit(status: PostboxStateStreamStatus) { updates.emit(status); kotlinx.coroutines.yield() }
 }

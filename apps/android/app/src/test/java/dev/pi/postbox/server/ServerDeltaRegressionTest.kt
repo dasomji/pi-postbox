@@ -150,5 +150,5 @@ private class DeltaStream : PostboxStateStream {
     var starts = 0
     override fun start() { starts++ }
     override fun close() {}
-    suspend fun emit(status: PostboxStateStreamStatus) { updates.emit(status) }
+    suspend fun emit(status: PostboxStateStreamStatus) { updates.emit(status); kotlinx.coroutines.yield() }
 }
