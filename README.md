@@ -26,6 +26,8 @@ npm run build
 npm run smoke
 ```
 
+With npm 12, complete the [native SQLite install step](#npm-12-native-sqlite-install) before smoke verification or server startup.
+
 Start the local server with defaults:
 
 ```bash
@@ -85,6 +87,25 @@ pi-postbox-server
 ```
 
 `npm install -g @wienerberliner/pi-postbox` is only needed when you want `pi-postbox-server` on your shell `PATH`; it is distinct from `pi install`.
+
+### npm 12 native SQLite install
+
+npm 12 blocks dependency install scripts by default, including the native
+`better-sqlite3` addon. Before starting the globally installed server, explicitly build that
+addon with the installed package's own command:
+
+```bash
+npm run install --prefix "$(npm root -g)/@wienerberliner/pi-postbox/node_modules/better-sqlite3"
+```
+
+For a source checkout, run `npm run install --prefix node_modules/better-sqlite3`
+after `npm install` and before smoke verification/startup. For a Pi-managed
+package, use its actual installed package directory followed by
+`node_modules/better-sqlite3` as the prefix. Repeat the step after an install/update
+if npm reports the script was blocked or the server cannot load the SQLite
+bindings. This explicitly runs one addon's install command; it does not change
+repository or global install-script policy. npm 10/11 normally run this script
+during installation.
 
 ## Agent tool contracts
 

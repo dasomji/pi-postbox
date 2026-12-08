@@ -17,7 +17,7 @@ export function parseNpmPackOutput(stdout) {
           typeof pack.filename === "string" &&
           Array.isArray(pack.files) &&
           pack.files.length &&
-          pack.files.every((file) => typeof file.path === "string"),
+          pack.files.every((file) => file && typeof file.path === "string"),
       )
     )
       return records;

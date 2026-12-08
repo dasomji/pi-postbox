@@ -15,6 +15,13 @@ for (const [version, value] of [
     }
   });
 test("refuses missing, malformed or empty pack inventories", () => {
-  for (const output of ["vite only", "[]", "{}", '[{"files":[]}]', "[null]"])
+  for (const output of [
+    "vite only",
+    "[]",
+    "{}",
+    '[{"files":[]}]',
+    "[null]",
+    JSON.stringify([{ ...pack, files: [null] }]),
+  ])
     assert.throws(() => parseNpmPackOutput(output), /No valid npm pack/);
 });

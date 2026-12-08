@@ -188,6 +188,18 @@ describe("release packaging and operator docs", () => {
       await installPackedPackage();
 
       const packageRoot = join(installPrefix, "lib", "node_modules", "@wienerberliner", "pi-postbox");
+      const { stdout: npmVersion } = await execFileAsync("npm", ["--version"], { timeout: 30_000 });
+      const npmMajor = Number(npmVersion.trim().split(".")[0]);
+      expect(Number.isInteger(npmMajor), "npm must report a valid major version").toBe(true);
+      if (npmMajor >= 12) {
+        // npm 12 blocks dependency install scripts by default. Exercise the
+        // documented, package-specific repair without changing script policy.
+        await execFileAsync("npm", ["run", "install", "--prefix", join(packageRoot, "node_modules", "better-sqlite3")], {
+          cwd: installPrefix,
+          maxBuffer: 10 * 1024 * 1024,
+          timeout: 180_000
+        });
+      }
       const protocolDependencyRoot = join(packageRoot, "node_modules", "@pi-postbox", "protocol");
       await expect(
         lstat(protocolDependencyRoot),
@@ -198,7 +210,7 @@ describe("release packaging and operator docs", () => {
       const extensionDependencyResolverPath = join(packageRoot, "packages", "extension", "src", "resolve-question-chat-runtime.mjs");
       await writeFile(
         resolverPath,
-        'import { SERVICE_NAME } from "./protocol.js";\nimport sharp from "sharp";\nimport { ImageStore } from "./services/imageStore.js";\nconst bytes = await sharp({create:{width:2,height:2,channels:3,background:"red"}}).png().toBuffer();\nif (!bytes.length || typeof ImageStore !== "function") throw new Error("Packaged media runtime unavailable");\nconsole.log(SERVICE_NAME);\n'
+        'import { SERVICE_NAME } from "./protocol.js";\nimport Database from "better-sqlite3";\nconst db = new Database(":memory:");\nif (db.prepare("SELECT 1 AS value").get().value !== 1) throw new Error("Packaged SQLite runtime unavailable");\ndb.close();\nimport sharp from "sharp";\nimport { ImageStore } from "./services/imageStore.js";\nconst bytes = await sharp({create:{width:2,height:2,channels:3,background:"red"}}).png().toBuffer();\nif (!bytes.length || typeof ImageStore !== "function") throw new Error("Packaged media runtime unavailable");\nconsole.log(SERVICE_NAME);\n'
       );
       await writeFile(
         extensionDependencyResolverPath,
