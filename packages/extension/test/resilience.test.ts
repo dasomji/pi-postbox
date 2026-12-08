@@ -27,7 +27,15 @@ const askPayload: AskCreatePayload = {
 const LOCAL_POSTBOX_URL = "http://127.0.0.1:32187/";
 const TAILNET_POSTBOX_URL = "https://postbox.tailnet.example:32187";
 
+const clients: PostboxClient[] = [];
+
+function cleanupClients(): void {
+  for (const client of clients.splice(0)) client.stop();
+  FakeSocket.instances = [];
+}
+
 afterEach(() => {
+  cleanupClients();
   vi.useRealTimers();
 });
 
@@ -60,9 +68,15 @@ class FakeSocket {
   // Wait for the end of the async delivery operation, including replay acks,
   // rather than polling an earlier callback or durable-write side effect.
   waitForSent(type: string, count = 1): Promise<void> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        this.sentListeners.delete(check);
+        const types = this.sent.map((message) => (message as { type?: string }).type);
+        reject(new Error(`Timed out waiting for ${count} ${type} message(s); sent types: ${JSON.stringify(types)}`));
+      }, 2_000);
       const check = () => {
         if (this.sent.filter((message) => (message as { type?: string }).type === type).length < count) return;
+        clearTimeout(timeout);
         this.sentListeners.delete(check);
         resolve();
       };
@@ -95,7 +109,7 @@ class FakeSocket {
 }
 
 function createClient(options: Partial<ConstructorParameters<typeof PostboxClient>[0]> = {}): PostboxClient {
-  return new PostboxClient({
+  const client = new PostboxClient({
     serverUrl: "http://postbox.local",
     registration,
     heartbeatMs: 60_000,
@@ -104,6 +118,8 @@ function createClient(options: Partial<ConstructorParameters<typeof PostboxClien
     WebSocketImpl: FakeSocket as never,
     ...options
   });
+  clients.push(client);
+  return client;
 }
 
 function selectedTarget(url: string, role: "dev" | "production" = "dev", instanceId = `${role}-instance`) {
@@ -354,6 +370,42 @@ describe("PostboxClient pending ask resilience", () => {
     const stopped = restarted.query("question.list", { sessionId: "session-1" });
     restarted.stop();
     await expect(stopped).rejects.toThrow("stopped");
+    client.stop();
+  });
+
+  it("keeps a previous test's scheduled reconnect out of the next client's replay sockets", async () => {
+    vi.useFakeTimers();
+    const previous = createClient();
+    previous.start();
+    const previousSocket = FakeSocket.instances[0]!;
+    previousSocket.open();
+    previousSocket.close();
+
+    // Model the discovery-query test ending with a reconnect still pending,
+    // then a later test replacing the shared socket list before that timer fires.
+    cleanupClients();
+    const client = createClient();
+    client.start();
+    const first = FakeSocket.instances[0]!;
+    first.open();
+    const answer = client.ask(askPayload);
+    void answer.catch(() => undefined);
+    first.close();
+
+    await vi.advanceTimersByTimeAsync(100);
+    const replaySocket = FakeSocket.instances[1]!;
+    replaySocket.open();
+    expect(replaySocket.sent).toEqual([
+      expect.objectContaining({ type: "session.register" }),
+      expect.objectContaining({ type: "ask.create", payload: expect.objectContaining({ requestId: askPayload.requestId }) })
+    ]);
+    expect(FakeSocket.instances).toHaveLength(2);
+    const result: AskResult = {
+      status: "answered", requestId: askPayload.requestId,
+      selectedValues: ["yes"], resolvedAt: "2026-06-03T00:00:01.000Z"
+    };
+    replaySocket.serverMessage({ type: "ask.resolved", requestId: askPayload.requestId, payload: result });
+    await expect(answer).resolves.toEqual(result);
   });
 
   it("bounds get_answer when the server never returns a correlated result", async () => {
@@ -549,7 +601,6 @@ describe("PostboxClient pending ask resilience", () => {
     await vi.advanceTimersByTimeAsync(100);
     const second = FakeSocket.instances[1];
     second.open();
-    await second.waitForSent("ask.create");
     const replay = second.sent.find((value) => (value as { type?: string }).type === "ask.create") as { requestId: string };
     second.serverMessage({ type: "ask.resolved", requestId: replay.requestId, payload: {
       status: "answered", requestId: "ask-receipt", selectedValues: ["yes"], resolvedAt: "2026-06-03T00:00:01.000Z"
@@ -936,7 +987,6 @@ describe("PostboxClient pending ask resilience", () => {
     await vi.advanceTimersByTimeAsync(100);
     const secondSocket = FakeSocket.instances[1];
     secondSocket.open();
-    await secondSocket.waitForSent("ask.create");
 
     expect(secondSocket.sent).toEqual([
       expect.objectContaining({ type: "session.register" }),
