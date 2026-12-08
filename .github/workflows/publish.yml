@@ -116,7 +116,12 @@ jobs:
           result=$(mktemp)
           if npm view "$package@$version" version --json --registry=https://registry.npmjs.org > "$result"; then
             node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1])) !== process.argv[2]) process.exit(1)' "$result" "$version"
-            echo "$package@$version is already published; skipping."
+            published_sha=$(npm view "$package@$version" gitHead --registry=https://registry.npmjs.org)
+            if [[ "$published_sha" != "$POSTBOX_RELEASE_SHA" ]]; then
+              echo "$package@$version: version reused for a different repository state (registry gitHead: $published_sha; release SHA: $POSTBOX_RELEASE_SHA)." >&2
+              exit 1
+            fi
+            echo "$package@$version is already published from $POSTBOX_RELEASE_SHA; skipping."
             echo "published=true" >> "$GITHUB_OUTPUT"
           elif node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1])).error?.code !== "E404") process.exit(1)' "$result"; then
             echo "published=false" >> "$GITHUB_OUTPUT"
@@ -124,6 +129,26 @@ jobs:
             cat "$result" >&2
             exit 1
           fi
+
+      - name: Refuse moving latest backwards
+        if: steps.registry.outputs.published == 'false'
+        run: |
+          package=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          latest=$(npm view "$package" dist-tags.latest --json --registry=https://registry.npmjs.org)
+          node -e '
+            const semver = require("semver");
+            const version = process.argv[1];
+            const latest = JSON.parse(process.argv[2]);
+            if (!semver.valid(version) || !semver.valid(latest)) {
+              console.error("Cannot compare release version and npm latest; refusing to publish.");
+              process.exit(1);
+            }
+            if (semver.gt(latest, version)) {
+              console.error(`Refusing to move npm latest backwards from ${latest} to ${version}.`);
+              process.exit(1);
+            }
+          ' "$version" "$latest"
 
       - name: Publish to npm
         if: steps.registry.outputs.published == 'false'

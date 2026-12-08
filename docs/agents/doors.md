@@ -30,13 +30,15 @@ Proposed rules never govern the PR that introduces them.
 
 single-user: rollback-ok
 
-rollback: Open a revert PR that reverts the merged change's code and docs but bumps root, workspace and lockfile versions to the next patch not used by any repository state or npm release (never restoring or reusing the reverted or merged version), pass the same gates, then merge it with Daniel's per-PR approval; that merge's push publishes the newer patch containing the revert.
+rollback: Open a revert PR that reverts the merged change's code and docs but bumps root, workspace and lockfile versions to the next patch not used by any repository state or npm release (never restoring or reusing the reverted or merged version), pass the same gates, then merge it with Daniel's per-PR approval; that merge's successful CI publishes the newer patch containing the revert.
 
 Successful main-push or reviewed main-branch recovery CI triggers
 `.github/workflows/publish.yml`, which publishes the tested revision's root
 `package.json` version (a new patch under the AGENTS.md version rule) to the public
-npm registry after its gates. Superseded CI completions skip release; already
-published versions skip cleanly under a per-version lock.
+npm registry after its gates. Superseded CI completions skip release. Reusing a
+published version for a different repository state fails the release; only a
+retry whose SHA matches the registry's `gitHead` skips cleanly under a per-version
+lock. Publishing also refuses to move npm `latest` backwards.
 While that holds, every merge is a public, irreversible release and needs Daniel's
 per-PR approval (merge G2/G7), even with this marker. Only once publishing stops being automatic on every merge
 (for example, with a separate release step) may agents merge covered PRs without
@@ -54,8 +56,10 @@ per-PR approval. Read rules from the refreshed default branch; the marker never
 bypasses one-way-door judgment, data/secrets/spend/deletion authorization or the
 merge workflow's gates.
 
-G6 deploy-health: the `publish.yml` run for the merge commit must reach success,
-and `npm view @wienerberliner/pi-postbox version` must show the new version.
+G6 deploy-health: the `publish.yml` run triggered by the merge commit's successful
+CI must succeed, and `npm view @wienerberliner/pi-postbox version` must show its
+version. A superseded merge is covered by the later merge's release; its version
+is intentionally skipped.
 Never unpublish, reuse a version or publish manually. Deprecating a bad version is
 Daniel's decision. `publish.yml` publishes through GitHub OIDC (`id-token: write`);
 agents never use npm credentials.

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -229,17 +229,83 @@ test("release checks use the tested SHA, retain OIDC, and serialize by package v
   const last = steps.at(-1);
   assert.equal(last.if, "steps.registry.outputs.published == 'false'");
   assert.equal(last.run, "npm publish --access public --provenance");
+  assert.equal(steps.at(-2).name, "Refuse moving latest backwards");
+  assert.equal(steps.at(-2).if, last.if);
 });
 
-test("registry guard skips published versions and fails closed on lookup errors", () => {
+function runRegistryRead(command, env) {
+  const dir = mkdtempSync(join(tmpdir(), "postbox-registry-test-"));
+  try {
+    const output = join(dir, "outputs");
+    const args = join(dir, "args");
+    const p = spawnSync(
+      "bash",
+      [
+        "-e",
+        "-o",
+        "pipefail",
+        "-c",
+        `npm() {
+          printf '%s\\n' "$@" >> "$NPM_ARGS"
+          case "$3" in
+            version)
+              printf '%s' "$REGISTRY_RESPONSE"
+              return "$REGISTRY_STATUS" ;;
+            gitHead)
+              printf '%s' "$REGISTRY_GIT_HEAD"
+              return "$REGISTRY_GIT_HEAD_STATUS" ;;
+            dist-tags.latest)
+              printf '%s' "$REGISTRY_LATEST"
+              return "$REGISTRY_LATEST_STATUS" ;;
+            *) echo "Unexpected npm command" >&2; return 99 ;;
+          esac
+        }
+        ${command}`,
+      ],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          TMPDIR: dir,
+          GITHUB_OUTPUT: output,
+          NPM_ARGS: args,
+          REGISTRY_GIT_HEAD_STATUS: "0",
+          REGISTRY_LATEST_STATUS: "0",
+          ...env,
+        },
+      },
+    );
+    return {
+      ...p,
+      args: readFileSync(args, "utf8"),
+      output: existsSync(output) ? readFileSync(output, "utf8") : null,
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("registry guard skips only the same published commit and fails closed on lookup errors", () => {
   const command = publish.jobs.publish.steps.find(
     (step) => step.id === "registry",
   ).run;
   const { name, version } = JSON.parse(
     readFileSync(resolve(root, "package.json"), "utf8"),
   );
-  for (const [label, status, response, published] of [
-    ["already published", 0, JSON.stringify(version), true],
+  const sha = "a".repeat(40);
+  for (const [
+    label,
+    status,
+    response,
+    published,
+    gitHead = sha,
+    gitHeadStatus = 0,
+  ] of [
+    ["already published from same commit", 0, JSON.stringify(version), true],
+    ["version reused", 0, JSON.stringify(version), null, "b".repeat(40)],
+    ["missing gitHead", 0, JSON.stringify(version), null, ""],
+    ["gitHead lookup failure", 0, JSON.stringify(version), null, "", 1],
     ["unpublished", 1, '{"error":{"code":"E404"}}', false],
     ["network error", 1, '{"error":{"code":"ECONNRESET"}}', null],
     ["registry error", 1, '{"error":{"code":"E500"}}', null],
@@ -248,49 +314,63 @@ test("registry guard skips published versions and fails closed on lookup errors"
     ["empty result", 0, "", null],
     ["unexpected version", 0, '"0.0.0-unexpected"', null],
   ]) {
-    const dir = mkdtempSync(join(tmpdir(), "postbox-registry-test-"));
-    try {
-      const output = join(dir, "outputs");
-      const args = join(dir, "args");
-      const p = spawnSync(
-        "bash",
-        [
-          "-e",
-          "-o",
-          "pipefail",
-          "-c",
-          `npm() {
-            printf '%s\\n' "$@" >> "$NPM_ARGS"
-            printf '%s' "$REGISTRY_RESPONSE"
-            return "$REGISTRY_STATUS"
-          }
-          ${command}`,
-        ],
-        {
-          cwd: root,
-          encoding: "utf8",
-          env: {
-            ...process.env,
-            TMPDIR: dir,
-            GITHUB_OUTPUT: output,
-            NPM_ARGS: args,
-            REGISTRY_STATUS: String(status),
-            REGISTRY_RESPONSE: response,
-          },
-        },
-      );
-      assert.equal(p.status === 0, published !== null, `${label}: ${p.stderr}`);
-      assert.equal(
-        readFileSync(args, "utf8"),
-        `view\n${name}@${version}\nversion\n--json\n--registry=https://registry.npmjs.org\n`,
-        "only exact-version registry reads are allowed in this test",
-      );
-      if (published !== null) {
-        assert.equal(readFileSync(output, "utf8"), `published=${published}\n`);
-      }
-      if (published) assert.match(p.stdout, /already published; skipping/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+    const p = runRegistryRead(command, {
+      POSTBOX_RELEASE_SHA: sha,
+      REGISTRY_STATUS: String(status),
+      REGISTRY_RESPONSE: response,
+      REGISTRY_GIT_HEAD: gitHead,
+      REGISTRY_GIT_HEAD_STATUS: String(gitHeadStatus),
+    });
+    assert.equal(p.status === 0, published !== null, `${label}: ${p.stderr}`);
+    const queriedGitHead = status === 0 && response === JSON.stringify(version);
+    assert.equal(
+      p.args,
+      `view\n${name}@${version}\nversion\n--json\n--registry=https://registry.npmjs.org\n` +
+        (queriedGitHead
+          ? `view\n${name}@${version}\ngitHead\n--registry=https://registry.npmjs.org\n`
+          : ""),
+      "only exact-version registry reads are allowed in this test",
+    );
+    assert.equal(
+      p.output,
+      published === null ? null : `published=${published}\n`,
+    );
+    if (published)
+      assert.match(p.stdout, /already published from .*; skipping/);
+    if (queriedGitHead && gitHead !== sha && gitHeadStatus === 0) {
+      assert.match(p.stderr, /version reused for a different repository state/);
+    }
+  }
+});
+
+test("latest guard compares semantic versions and refuses a backwards release", () => {
+  const command = publish.jobs.publish.steps.at(-2).run;
+  const { name, version } = JSON.parse(
+    readFileSync(resolve(root, "package.json"), "utf8"),
+  );
+  for (const [latest, accepted, status = 0] of [
+    [version, true],
+    ["0.0.1", true],
+    [`${version}-beta.1`, true],
+    [`${version}+build.1`, true],
+    ["99.0.0", false],
+    ["99.0.0-beta.1", false],
+    ["invalid", false],
+    [null, false],
+    [42, false],
+    [version, false, 1],
+  ]) {
+    const p = runRegistryRead(command, {
+      REGISTRY_LATEST: JSON.stringify(latest),
+      REGISTRY_LATEST_STATUS: String(status),
+    });
+    assert.equal(p.status === 0, accepted, `${latest}: ${p.stderr}`);
+    assert.equal(
+      p.args,
+      `view\n${name}\ndist-tags.latest\n--json\n--registry=https://registry.npmjs.org\n`,
+    );
+    if (latest?.startsWith?.("99.")) {
+      assert.match(p.stderr, /Refusing to move npm latest backwards/);
     }
   }
 });
