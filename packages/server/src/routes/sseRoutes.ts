@@ -19,7 +19,7 @@ export async function registerSseRoutes(app: FastifyInstance, broadcaster: State
 
     const unsubscribe = broadcaster.subscribe(sendState);
     const keepAlive = setInterval(() => {
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.write(": keepalive\n\n");
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.write(`event: heartbeat\ndata: ${JSON.stringify(withProtocolVersion({}))}\n\n`);
     }, 15_000);
     keepAlive.unref?.();
 

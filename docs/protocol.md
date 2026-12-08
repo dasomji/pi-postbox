@@ -20,7 +20,7 @@ Current protocol payloads contain no top-level handoff `context`. Database start
 | `GET /healthz` | Health/status check and authoritative server profile identity for clients, wrappers, smoke tests, and operators. |
 | `GET /` | Built Svelte UI shell served by `pi-postbox-server`. |
 | `GET /api/state` | Current live-state snapshot: sessions plus pending ask request snapshots only. Terminal requests remain available through History. |
-| `GET /api/state/events` | Authoritative live-state SSE bootstrap. Sends one fresh pending-only `state` event on connection/reconnection, then snapshots after changes. |
+| `GET /api/state/events` | Authoritative live-state SSE bootstrap. Sends one fresh pending-only `state` event on connection/reconnection, then snapshots after changes. Sends a named `heartbeat` event every 15 seconds. |
 | `GET /api/requests` | Request list, optionally filtered with `?status=pending|answered|cancelled|expired|superseded`. |
 | `POST /api/requests/:requestId/answer` | Browser/user answer action. First pending answer wins. A stale `expectedRevision` returns HTTP 409 with `error: "stale_revision"`. |
 | `POST /api/requests/:requestId/cancel` | Browser/user cancel action. |
@@ -35,6 +35,15 @@ Current protocol payloads contain no top-level handoff `context`. Database start
 | `POST /admin/shutdown` | Gracefully stop the server. Loopback-only: rejected (403) unless the request comes straight from `127.0.0.1`/`::1` with no proxy-forwarding headers, so it is unreachable through Tailscale/lizardtail. Returns `202` then closes the app and exits. Used by `npm run dev` to stop a production server holding the canonical port. |
 
 Dynamic `/api/*` responses declare `Cache-Control: no-store`. Eligible non-streaming responses negotiate Brotli or gzip above the server compression threshold; hijacked event streams preserve immediate streaming semantics. Dashboard startup and notification routing use the state event stream's initial snapshot rather than also fetching `/api/state`. A reconnect receives a new authoritative snapshot, replacing state that may have gone stale while disconnected.
+
+The state stream's `heartbeat` is a transport liveness event with only
+`protocolVersion` in its JSON data. It does not change Question state. Clients
+ignore unknown named events; older web and Android clients keep consuming `state`
+without parsing heartbeats. The web client treats 45 seconds without a `state` or
+`heartbeat` event as a stream failure, closes that subscription and uses the normal
+health/snapshot recovery path. An outage retains pending Questions and answer
+drafts while disabling delivery until fresh compatible state returns. This additive
+transport event does not change the snapshot schemas or generated Android contract.
 
 Every `/healthz` and `/api/*` response carries `X-Postbox-Protocol-Version`. Every Android-facing JSON, state SSE, Question Chat SSE, and FCM envelope also carries required top-level `protocolVersion` evidence. Android sends `X-Postbox-Client-Protocol-Version` on every request. A present client version that is not exactly equal to the server protocol receives a versioned `426 Upgrade Required` response before route logic or any state-changing command executes; the header may be absent only for browser and legacy clients during migration.
 

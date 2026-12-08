@@ -359,6 +359,7 @@ export class PostboxStore {
     let cancelled = false;
     let fallbackTimer: ReturnType<typeof setInterval> | undefined;
     let events: EventSource | undefined;
+    let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
     let polling = false;
     const startupAbort = new AbortController();
     let recoveryAbort: AbortController | undefined;
@@ -462,21 +463,39 @@ export class PostboxStore {
         startPollingFallback();
       } else if (!events || events.readyState === 2) {
         deferredLiveState = undefined;
-        events = new EventSource("/api/state/events");
-        events.addEventListener("state", (event) => {
-          if (cancelled) return;
-          const data = String((event as MessageEvent).data);
-          if (!this.lastHealth) deferredLiveState = { data, sequence: ++this.snapshotSequence };
-          else applyLiveState(data);
-        });
-        events.onerror = () => {
-          if (cancelled) return;
+        const source = new EventSource("/api/state/events");
+        events = source;
+        const streamError = () => {
+          if (cancelled || events !== source) return;
+          clearTimeout(watchdogTimer);
           deferredLiveState = undefined;
           this.lastHealth = undefined;
           this.connection = { status: "unavailable", message: "Live updates disconnected. Reconnecting…" };
           this.syncing = true;
           startPollingFallback();
         };
+        const observeActivity = () => {
+          if (cancelled || events !== source) return;
+          clearTimeout(watchdogTimer);
+          // Three missed 15-second heartbeats also catch silently half-open streams.
+          // Closing forces a new subscription (and fresh state) after health recovers.
+          watchdogTimer = setTimeout(() => {
+            if (cancelled || events !== source) return;
+            source.close();
+            streamError();
+          }, LIVE_STATE_TIMEOUT_MS);
+        };
+        observeActivity(); // Bound even a subscription that never opens/delivers state.
+        source.addEventListener("open", observeActivity);
+        source.addEventListener("heartbeat", observeActivity);
+        source.addEventListener("state", (event) => {
+          if (cancelled || events !== source) return;
+          observeActivity();
+          const data = String((event as MessageEvent).data);
+          if (!this.lastHealth) deferredLiveState = { data, sequence: ++this.snapshotSequence };
+          else applyLiveState(data);
+        });
+        source.onerror = streamError;
       }
     };
 
@@ -513,6 +532,7 @@ export class PostboxStore {
       startupAbort.abort();
       recoveryAbort?.abort();
       events?.close();
+      clearTimeout(watchdogTimer);
       if (fallbackTimer) clearInterval(fallbackTimer);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
@@ -521,6 +541,7 @@ export class PostboxStore {
 
 const SIDEBAR_RECENT_OFFLINE_WINDOW_MS = 5 * 60 * 1000;
 const STALE_AFTER_RESUME_MS = 10_000;
+const LIVE_STATE_TIMEOUT_MS = 45_000;
 
 function isSidebarSessionVisible(session: SessionSnapshot, snapshotTimestamp: string | undefined): boolean {
   if (session.presence !== "offline") return true;

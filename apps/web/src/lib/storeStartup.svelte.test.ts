@@ -58,6 +58,16 @@ class FakeEventSource {
     for (const listener of this.listeners.get("state") ?? []) listener(event);
   }
 
+  emitOpen(): void {
+    this.readyState = 1;
+    for (const listener of this.listeners.get("open") ?? []) listener(new Event("open"));
+  }
+
+  emitHeartbeat(): void {
+    this.readyState = 1;
+    for (const listener of this.listeners.get("heartbeat") ?? []) listener(new MessageEvent("heartbeat", { data: "{}" }));
+  }
+
   close(): void { this.readyState = 2; }
 }
 
@@ -79,6 +89,89 @@ afterEach(() => {
 });
 
 describe("dashboard live-state bootstrap", () => {
+  it("rearms the watchdog when native EventSource reconnects without delivering state", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input) === "/healthz"
+      ? createHealthResponse({ startedAtMs: 1_000 }) : SNAPSHOT)));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      source.emitState(SNAPSHOT);
+      source.readyState = 0;
+      source.onerror?.(new Event("error"));
+      source.emitOpen(); // Headers arrive after native reconnect, but no state/heartbeats follow.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.connection.status).toBe("connected"); // Recovery's HTTP snapshot succeeded.
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(source.readyState).toBe(2);
+      expect(FakeEventSource.instances).toHaveLength(2);
+    } finally { stop(); }
+  });
+
+  it("detects a silently dead stream within three heartbeat intervals and recovers on resume", async () => {
+    vi.useFakeTimers();
+    let offline = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (offline) throw new TypeError("Host asleep");
+      return Response.json(String(input) === "/healthz" ? createHealthResponse({ startedAtMs: 1_000 }) : SNAPSHOT);
+    }));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const events = FakeEventSource.instances[0]!;
+      events.emitState(SNAPSHOT);
+      store.selectRequest("ask-notification");
+      const draft = store.questionDraft(SNAPSHOT.requests[0]!);
+      draft.selected = ["ship"];
+      draft.note = "Resume this answer";
+      await vi.advanceTimersByTimeAsync(30_000);
+      events.emitHeartbeat();
+      offline = true;
+      await vi.advanceTimersByTimeAsync(44_999);
+      expect(store.connection.status).toBe("connected");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(events.readyState).toBe(2);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.syncing).toBe(true);
+      expect(store.selectedRequest?.status).toBe("pending");
+      expect(store.questionDraft(SNAPSHOT.requests[0]!)).toEqual(draft);
+      offline = false;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      const replacement = FakeEventSource.instances[1]!;
+      replacement.emitState(SNAPSHOT);
+      expect(store.connection.status).toBe("connected");
+      expect(store.syncing).toBe(false);
+      // A stale callback from the closed stream must not touch the new subscription.
+      events.onerror?.(new Event("error"));
+      events.emitState({ ...SNAPSHOT, requests: [] });
+      expect(store.pendingRequests).toHaveLength(1);
+      for (let count = 0; count < 4; count++) {
+        await vi.advanceTimersByTimeAsync(15_000);
+        replacement.emitHeartbeat();
+        expect(store.connection.status).toBe("connected");
+      }
+      stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(FakeEventSource.instances).toHaveLength(2);
+    } finally { stop(); }
+  });
+
+  it("times out a subscription that never delivers its initial state", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(createHealthResponse({ startedAtMs: 1_000 }))));
+    const stop = store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const source = FakeEventSource.instances[0]!;
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(source.readyState).toBe(2);
+      expect(store.connection.status).toBe("unavailable");
+      expect(store.syncing).toBe(true);
+    } finally { stop(); }
+  });
+
   it("releases a hung visibility refresh and shared notification read so recovery can retry", async () => {
     vi.useFakeTimers();
     let hanging = true;
