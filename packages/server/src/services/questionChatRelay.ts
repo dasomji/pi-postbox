@@ -74,6 +74,7 @@ const MAX_DEDUPE_TTL_MS = 60 * 60_000;
 const MAX_DEDUPE_CAPACITY = 4_096;
 
 export class QuestionChatRelay {
+  private closed = false;
   private readonly extensions = new Map<string, BoundExtension>();
   private readonly pending = new Map<string, PendingCommand>();
   private readonly activeChats = new Map<string, QuestionChatIdentity>();
@@ -106,6 +107,7 @@ export class QuestionChatRelay {
   }
 
   bind(sessionId: string, connectionId: string, socket: WebSocket): void {
+    if (this.closed) return;
     this.extensions.set(sessionId, { connectionId, socket });
     this.reconcilingSessions.add(sessionId);
     for (const [requestId, cleanup] of this.deferredCleanup) {
@@ -367,6 +369,7 @@ export class QuestionChatRelay {
   }
 
   close(): void {
+    this.closed = true;
     for (const [commandId, pending] of this.pending) {
       clearTimeout(pending.timer);
       pending.resolve(unavailableResult("extension_offline", "The Postbox server stopped before Chat responded."));

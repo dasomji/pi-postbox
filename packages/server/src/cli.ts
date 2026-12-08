@@ -19,6 +19,7 @@ import { getServerRuntimeIdentity } from "./runtimeIdentity.js";
 import { serviceMain } from "./service.js";
 import { createServer } from "node:net";
 import { capServiceStderrLog } from "./serviceLog.js";
+import { createShutdownHandler } from "./shutdown.js";
 import {
   cleanupProfileTarget,
   createProfileInstanceId,
@@ -470,18 +471,8 @@ export async function main(argv = process.argv.slice(2), env = process.env): Pro
   // supervisor retry must never migrate beneath an already-running older server.
   await assertConfiguredPortAvailable(options.host, options.port);
 
-  let shuttingDown = false;
-  async function requestShutdown(): Promise<void> {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    try {
-      await app.close();
-    } finally {
-      process.exit(0);
-    }
-  }
-
   const app = await createCliPostboxApp(options, () => void requestShutdown());
+  const requestShutdown = createShutdownHandler(app);
 
   process.once("SIGINT", () => void requestShutdown());
   process.once("SIGTERM", () => void requestShutdown());

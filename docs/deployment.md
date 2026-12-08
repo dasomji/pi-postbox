@@ -62,6 +62,15 @@ convenience fallback: `spawn`/`unref` does not restart a crashed process or star
 one after reboot. Tailscale Serve retains its mapping independently; a missing
 backend can therefore return HTTP 502 even when the mapping looks correct.
 
+SIGTERM, SIGINT and the loopback `/admin/shutdown` endpoint drain state and
+Question Chat event streams, pending Chat commands and extension WebSockets before
+closing SQLite (including its normal WAL checkpoint). WebSocket peers get a
+250 ms close-handshake grace period before termination; disconnect bookkeeping is
+persisted before the database closes. Clients treat this as a disconnect and can
+reconnect when the server returns. Shutdown normally exits successfully; a close
+failure or a five-second shutdown timeout is logged and exits non-zero so the
+supervisor can report or recover from it.
+
 Use **Node >=22.19.0** and the same package copy installed for Pi. A global npm
 installation is optional; the usual `pi install` copy can install its service directly:
 
