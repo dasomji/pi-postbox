@@ -1,4 +1,5 @@
 // postbox:reads-fixtures-only -- all read paths belong to mkdtemp fixtures and their private runtime/fork directories.
+import { createHash } from "node:crypto";
 import { SessionManager, type CreateAgentSessionOptions, type CreateAgentSessionResult, type PromptOptions } from "@earendil-works/pi-coding-agent";
 import { rmSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -316,7 +317,7 @@ describe("Pi Question Chat runtime adapter", () => {
     expect(existsSync(runtimeDir)).toBe(false);
   });
 
-  it("never re-executes after reload when acceptance bookkeeping failed after SDK acceptance", async () => {
+  it("returns acceptance and emits started/generating despite an outcome-write failure, then fails closed on reload", async () => {
     const fixture = createSourceFixture();
     const privateRoot = join(fixture.root, "write-ahead");
     const disk = new FileQuestionChatRecoveryStore(privateRoot);
@@ -341,7 +342,20 @@ describe("Pi Question Chat runtime adapter", () => {
     const registry = new QuestionChatRuntimeRegistry(new PiQuestionChatRuntimeAdapter({ ...options, recoveryStore: disk }));
     await registry.activate({ requestId: "ask-write-ahead", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
     const command = { clientCommandId: "stable-command", message: "Do not repeat model work" };
-    await expect(registry.send("ask-write-ahead", "owner", command)).rejects.toThrow("simulated outcome write failure");
+    const events: QuestionChatEvent[] = [];
+    registry.subscribe("ask-write-ahead", (event) => events.push(event));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await expect(registry.send("ask-write-ahead", "owner", command)).resolves.toMatchObject({ status: "accepted", mode: "turn" });
+      await expect(registry.send("ask-write-ahead", "owner", command)).resolves.toMatchObject({ status: "accepted" });
+      expect(events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: "message.started", message: expect.objectContaining({ id: "stable-command" }) }),
+        expect.objectContaining({ type: "lifecycle", state: "generating" })
+      ]));
+      expect(warning).toHaveBeenCalledOnce();
+      expect(JSON.stringify(warning.mock.calls)).not.toContain(command.message);
+      expect(disk.load("ask-write-ahead").manifest.commands?.[0]?.state).toBe("pending");
+    } finally { warning.mockRestore(); }
     await registry.suspendAll();
     write.mockRestore();
     const reloaded = new QuestionChatRuntimeRegistry(new PiQuestionChatRuntimeAdapter({ ...options, privateRoot }));
@@ -350,6 +364,77 @@ describe("Pi Question Chat runtime adapter", () => {
     await expect(reloaded.send("ask-write-ahead", "owner", command)).rejects.toMatchObject({ code: "invalid_command" });
     expect(prompt).toHaveBeenCalledOnce();
     await reloaded.cleanup("ask-write-ahead");
+  });
+
+  it("removes a definitively rejected Stop receipt when abort throws", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "rejected-stop");
+    const abort = vi.fn(async () => undefined).mockRejectedValueOnce(new Error("abort rejected"));
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      privateRoot, agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async () => ({ session: {
+        model: { provider: "test-provider", id: "source-model" },
+        prompt: async (_text: string, options: PromptOptions) => { options.preflightResult?.("started"); },
+        abort, dispose: () => undefined
+      }, extensionsResult: { extensions: [], errors: [], runtime: undefined } }) as unknown as CreateAgentSessionResult
+    });
+    const runtime = await adapter.create({ requestId: "ask-stop-rejection", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    await runtime.send({ clientCommandId: "send", message: "start" });
+    await expect(runtime.stop({ clientCommandId: "same-stop" })).rejects.toThrow("abort rejected");
+    const disk = new FileQuestionChatRecoveryStore(privateRoot);
+    expect(disk.load("ask-stop-rejection").manifest.commands?.filter((receipt) => receipt.kind === "stop")).toEqual([]);
+    await expect(runtime.stop({ clientCommandId: "same-stop" })).resolves.toMatchObject({ status: "accepted" });
+    expect(abort).toHaveBeenCalledTimes(2);
+    await runtime.terminate();
+  });
+
+  it("returns an accepted Stop when cleanup deletes its manifest while abort is pending", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "cleanup-stop");
+    let finishAbort!: () => void;
+    const abort = vi.fn(async () => undefined).mockImplementationOnce(() => new Promise<void>((resolve) => { finishAbort = resolve; }));
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      privateRoot, agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: async () => ({ session: {
+        model: { provider: "test-provider", id: "source-model" },
+        prompt: async (_text: string, options: PromptOptions) => { options.preflightResult?.("started"); },
+        abort, dispose: () => undefined
+      }, extensionsResult: { extensions: [], errors: [], runtime: undefined } }) as unknown as CreateAgentSessionResult
+    });
+    const runtime = await adapter.create({ requestId: "ask-cleanup-stop", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    await runtime.send({ clientCommandId: "send", message: "start" });
+    const stop = runtime.stop({ clientCommandId: "stop" });
+    await runtime.terminate();
+    expect(readdirSync(privateRoot)).toEqual([]);
+    finishAbort();
+    await expect(stop).resolves.toMatchObject({ status: "accepted", clientCommandId: "stop" });
+    expect(readdirSync(privateRoot)).toEqual([]);
+  });
+
+  it("skips empty/corrupt manifests without deleting the private session or a colliding activation", async () => {
+    const fixture = createSourceFixture();
+    const privateRoot = join(fixture.root, "partial-manifest");
+    const disk = new FileQuestionChatRecoveryStore(privateRoot);
+    const fake = fakeCreateSession();
+    const adapter = new PiQuestionChatRuntimeAdapter({
+      recoveryStore: disk, agentDir: join(fixture.root, "agent"),
+      createModelRuntime: async () => ({ getModel: (provider: string, id: string) => ({ provider, id }), hasConfiguredAuth: () => true }) as any,
+      createAgentSession: fake.create
+    });
+    const runtime = await adapter.create({ requestId: "preserve-corrupt", ownerSessionId: "owner", source: freshSource(fixture.cwd) });
+    const original = disk.load("preserve-corrupt");
+    await runtime.suspend();
+    const sessionBytes = readFileSync(original.privateSessionPath, "utf8");
+    for (const corrupt of ["", "{partial", '{"version":2}']) {
+      writeFileSync(join(original.runtimeDirectory, "manifest.json"), corrupt);
+      expect(disk.list()).toEqual([]);
+      expect(readFileSync(original.privateSessionPath, "utf8")).toBe(sessionBytes);
+    }
+    await expect(adapter.create({ requestId: "preserve-corrupt", ownerSessionId: "owner", source: freshSource(fixture.cwd) })).rejects.toMatchObject({ code: "runtime_failure" });
+    expect(readFileSync(original.privateSessionPath, "utf8")).toBe(sessionBytes);
+    disk.remove("preserve-corrupt");
   });
 
   it("does not evict unexpired durable receipts when its command capacity fills", async () => {
@@ -377,7 +462,7 @@ describe("Pi Question Chat runtime adapter", () => {
     } finally { clock.mockRestore(); await runtime.terminate(); }
   });
 
-  it("deletes corrupt manifests and private-session symlink escapes without following them", async () => {
+  it("preserves unreadable recovery directories and refuses private-session symlinks without following them", async () => {
     const fixture = createSourceFixture();
     const privateRoot = join(fixture.root, "private-chats");
     mkdirSync(privateRoot, { recursive: true, mode: 0o700 });
@@ -392,7 +477,7 @@ describe("Pi Question Chat runtime adapter", () => {
       createAgentSession: fake.create
     });
     expect(adapter.listRecoveryOffers()).toEqual([]);
-    expect(existsSync(corruptDir)).toBe(false);
+    expect(existsSync(corruptDir)).toBe(true);
 
     const registry = new QuestionChatRuntimeRegistry(adapter);
     await registry.activate({
@@ -400,7 +485,7 @@ describe("Pi Question Chat runtime adapter", () => {
       ownerSessionId: "session-owner",
       source: freshSource(fixture.cwd)
     });
-    const runtimeDir = join(privateRoot, readdirSync(privateRoot)[0]!);
+    const runtimeDir = join(privateRoot, createHash("sha256").update("ask-symlink").digest("hex"));
     const manifest = JSON.parse(readFileSync(join(runtimeDir, "manifest.json"), "utf8"));
     await registry.suspendAll();
     const outside = join(fixture.root, "outside.jsonl");
@@ -409,7 +494,7 @@ describe("Pi Question Chat runtime adapter", () => {
     symlinkSync(outside, manifest.privateSessionPath);
 
     expect(adapter.listRecoveryOffers()).toEqual([]);
-    expect(existsSync(runtimeDir)).toBe(false);
+    expect(existsSync(runtimeDir)).toBe(true);
     expect(readFileSync(outside, "utf8")).toBe("outside must survive\n");
 
     await registry.activate({
@@ -417,14 +502,14 @@ describe("Pi Question Chat runtime adapter", () => {
       ownerSessionId: "session-owner",
       source: freshSource(fixture.cwd)
     });
-    const internalDir = join(privateRoot, readdirSync(privateRoot)[0]!);
+    const internalDir = join(privateRoot, createHash("sha256").update("ask-internal-symlink").digest("hex"));
     const internalManifest = JSON.parse(readFileSync(join(internalDir, "manifest.json"), "utf8"));
     await registry.suspendAll();
     const realSessionPath = `${internalManifest.privateSessionPath}.real`;
     renameSync(internalManifest.privateSessionPath, realSessionPath);
     symlinkSync(realSessionPath, internalManifest.privateSessionPath);
     expect(adapter.listRecoveryOffers()).toEqual([]);
-    expect(existsSync(internalDir)).toBe(false);
+    expect(existsSync(internalDir)).toBe(true);
   });
 
   it("deletes owned disk-only recovery manifests on replacement after reload", async () => {
@@ -667,6 +752,11 @@ describe("Pi Question Chat runtime adapter", () => {
       expect(runtime.snapshot.state).toBe("ready");
       expect(runtime.snapshot.messages).toEqual([]);
       expect(events).toEqual([]);
+      const disk = new FileQuestionChatRecoveryStore(join(fixture.root, "private-chats"));
+      expect(disk.load("handled-input").manifest.commands).toEqual([]);
+      prompt.mockImplementationOnce(async (_text, options) => { options.preflightResult?.("started"); });
+      await expect(runtime.send({ clientCommandId: "handled", message: "Handled by Pi" })).resolves.toMatchObject({ status: "accepted" });
+      expect(prompt).toHaveBeenCalledTimes(2);
     } finally {
       await runtime.terminate();
       rmSync(fixture.root, {recursive: true, force: true});

@@ -101,11 +101,10 @@ export class FileQuestionChatRecoveryStore implements QuestionChatRecoveryStore 
       try {
         records.push(this.loadDirectory(runtimeDirectory));
       } catch {
-        try {
-          this.removeDirectory(runtimeDirectory);
-        } catch (error) {
-          if (!isMissingPathError(error)) throw error;
-        }
+        // Missing/partial/corrupt metadata must not destroy the private session
+        // or its execution ledger. Skip it for operator repair; never follow
+        // unsafe session paths. Explicit owned cleanup can still remove it.
+        continue;
       }
     }
     return records;

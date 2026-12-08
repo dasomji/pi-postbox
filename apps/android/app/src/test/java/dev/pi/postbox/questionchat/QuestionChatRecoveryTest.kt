@@ -544,6 +544,57 @@ class QuestionChatRecoveryTest {
         assertEquals(1, f.client.stops.size)
     }
 
+    @Test fun stopRetrySurvivesSnapshotRenumberingAfterSendOrSteer() = runTest {
+        for (count in listOf(1, 2)) {
+            val f = Fixture(this)
+            val users = (1..count).map { QuestionChatMessage.User("client-command-$it", "message $it") }
+            f.client.snapshot = snapshot(QuestionChatState.GENERATING).copy(messages = users)
+            f.start()
+            f.client.fetch = { snapshot(QuestionChatState.GENERATING).copy(
+                messages = users.mapIndexed { index, user -> user.copy(id = "fork-entry-$index") }) }
+            f.client.stop = { throw IOException("lost Stop ACK") }
+            f.owner.dispatch(QuestionChatIntent.Stop)
+            val pending = f.owner.state.value.pendingCommand
+            assertEquals(QuestionChatCommandPhase.RETRYABLE, pending?.phase)
+            assertTrue(f.owner.state.value.actionMessage.orEmpty().contains("outcome unknown"))
+            f.client.stop = { id -> QuestionChatCommandResult.Accepted(QuestionChatStopResponse(id)) }
+            f.owner.dispatch(QuestionChatIntent.Retry)
+            assertEquals(listOf(pending?.clientCommandId, pending?.clientCommandId), f.client.stops)
+            f.owner.close()
+        }
+    }
+
+    @Test fun confirmingAnOlderSendKeepsReviewWarningForAnEditedRestoredDraft() = runTest {
+        val f = Fixture(this)
+        f.client.snapshot = snapshot(QuestionChatState.GENERATING)
+        f.start()
+        f.client.send = { _, _ -> awaitCancellation() }
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("original steer"))
+        f.owner.dispatch(QuestionChatIntent.SendDraft)
+        val id = f.client.sends.single().first
+        f.owner.dispatch(QuestionChatIntent.Stop)
+        f.owner.dispatch(QuestionChatIntent.DraftChanged("my edited draft"))
+        f.transport.event(QuestionChatEvent.MessageStarted("ask", 1, QuestionChatMessage.User(id, "original steer")))
+        assertEquals("my edited draft", f.owner.state.value.draftText)
+        assertTrue(f.owner.state.value.draftNeedsReview)
+    }
+
+    @Test fun foregroundEntryRestartsAnExhaustedReconnectBudget() = runTest {
+        val f = Fixture(this)
+        f.start()
+        f.client.fetch = { throw IOException() }
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(1_500); runCurrent()
+        assertEquals(3, f.transport.connections.size)
+        f.client.fetch = null
+        f.owner.dispatch(QuestionChatIntent.SetForeground(false))
+        f.owner.dispatch(QuestionChatIntent.SetForeground(true))
+        assertEquals(4, f.transport.connections.size)
+        f.transport.fact(QuestionChatEventTransportFact.EndOfStream)
+        advanceTimeBy(500); runCurrent()
+        assertEquals(5, f.transport.connections.size)
+    }
+
     private class Fixture(scope: TestScope, elapsedMillis: () -> Long = { scope.testScheduler.currentTime }) {
         val client = Client()
         val transport = Transport()

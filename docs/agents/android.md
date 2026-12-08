@@ -71,10 +71,12 @@ rejection, or expiry returns the text to the draft with a warning that it may ha
 been sent. The four-minute retry deadline uses Android `SystemClock.elapsedRealtime()`
 from **first** dispatch, so deep sleep counts toward expiry. Retry, foreground
 entry and fresh-snapshot promotion each check the elapsed deadline independently
-of the uptime-based coroutine delay. Retry, pause and rotation never extend it;
+of the uptime-based coroutine delay. Foreground entry starts a fresh reconnect
+budget as user intent. Retry, pause and rotation never extend the command deadline;
 it expires before the server/extension default five-minute dedupe lifetime. No command replays
 implicitly. A completed or changed authoritative turn clears an unconfirmed Stop;
-a Stop retry is scoped to the latest user-message identity observed at dispatch.
+a Stop retry is discarded only for a later user-message count or a completed
+turn, so snapshot renumbering of the same messages preserves it.
 
 Key changes retain only bounded text drafts for up to eight released Question
 keys in RAM (at most 16,002 characters each when restoring alongside a newer draft);

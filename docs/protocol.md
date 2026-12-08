@@ -85,13 +85,19 @@ and registry caches. The private v2 recovery manifest may contain up to 256 rece
 command receipts: hashed IDs and payload fingerprints, command kind, accepted
 mode, expiry and pending/accepted disposition. It contains no command message
 text. A write-ahead receipt is persisted before SDK invocation/abort; acceptance
-is then recorded before acknowledging. Recovered accepted commands return their
+is then recorded before acknowledging when storage is available. If outcome
+bookkeeping fails after SDK acceptance, the live command still returns accepted
+and emits its normal events, while the durable receipt remains uncertain. Known
+preflight rejections and failed aborts remove their receipts. Recovered accepted commands return their
 original acknowledgement without starting a turn or aborting a newer one. A
 recovered pending receipt returns non-retryable `invalid_command` with a “may
 have been sent — check the transcript” message. Unexpired receipts are never
 evicted to make room; capacity rejects new commands until receipts expire after
 five minutes. Existing manifests without receipts remain readable. Transcript
 finalization may renumber messages without changing these execution receipts.
+Recovery discovery skips unreadable/corrupt manifests without deleting their
+private session directories; they remain available for explicit repair or owned
+cleanup.
 
 Every correlated server-to-extension request/response command has a relay `requestId`; one-way notifications such as `chat.cleanup` do not require one. The extension response must carry that matching correlation id, and Question Chat payloads also carry the owning Postbox Question id. The principal command/result pairs are:
 

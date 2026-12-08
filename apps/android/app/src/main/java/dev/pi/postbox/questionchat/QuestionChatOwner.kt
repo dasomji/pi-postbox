@@ -85,9 +85,9 @@ class QuestionChatPendingCommand(
     val phase: QuestionChatCommandPhase = QuestionChatCommandPhase.IN_FLIGHT,
     val firstDispatchMs: Long,
     val kind: QuestionChatCommandKind = if (message == null) QuestionChatCommandKind.STOP else QuestionChatCommandKind.SEND,
-    val targetTurnId: String? = null
+    val targetUserMessageCount: Int? = null
 ) {
-    fun withPhase(phase: QuestionChatCommandPhase) = QuestionChatPendingCommand(clientCommandId, message, phase, firstDispatchMs, kind, targetTurnId)
+    fun withPhase(phase: QuestionChatCommandPhase) = QuestionChatPendingCommand(clientCommandId, message, phase, firstDispatchMs, kind, targetUserMessageCount)
     override fun toString(): String = "QuestionChatPendingCommand(redacted)"
 }
 
@@ -191,6 +191,7 @@ open class QuestionChatOwner(
                 val key = current.key ?: return@reduce
                 if (current.terminal) return@reduce
                 if (intent.foreground) {
+                    reconnectCount = 0
                     if (current.knownStarted) startSynchronize(key, generation) else startProbe(key, generation)
                 } else {
                     // A bounded dispatched command can finish through rotation/app switching.
@@ -583,7 +584,7 @@ open class QuestionChatOwner(
         // Stop of the authoritative turn takes priority over an uncertain Send/Steer.
         discardPendingCommand()
         dispatchCommand(key, expectedGeneration, QuestionChatPendingCommand(newCommandId(), null,
-            firstDispatchMs = monotonicMillis(), targetTurnId = turnId(session.snapshot)))
+            firstDispatchMs = monotonicMillis(), targetUserMessageCount = userMessageCount(session.snapshot)))
     }
 
     private fun dispatchCommand(key: QuestionChatBindingKey, expectedGeneration: Long, command: QuestionChatPendingCommand) {
@@ -699,19 +700,21 @@ open class QuestionChatOwner(
         }
     }
 
-    private fun turnId(snapshot: QuestionChatSnapshot): String? =
-        snapshot.messages.filterIsInstance<QuestionChatMessage.User>().lastOrNull()?.id
+    private fun userMessageCount(snapshot: QuestionChatSnapshot): Int =
+        snapshot.messages.count { it is QuestionChatMessage.User }
 
     private fun clearConfirmedRestoredDraft(snapshot: QuestionChatSnapshot) {
         val restored = restoredCommandDraft ?: return
         if (snapshot.messages.none { it is QuestionChatMessage.User && it.id == restored.commandId }) return
         val current = mutableState.value
-        val draft = when {
-            current.draftText == restored.text -> ""
-            current.draftText.endsWith("\n\n${restored.text}") -> current.draftText.removeSuffix("\n\n${restored.text}")
-            else -> current.draftText
+        when {
+            current.draftText == restored.text -> mutableState.value = current.copy(draftText = "", draftNeedsReview = false)
+            current.draftText.endsWith("\n\n${restored.text}") -> mutableState.value = current.copy(
+                draftText = current.draftText.removeSuffix("\n\n${restored.text}"), draftNeedsReview = false)
+            // An edited draft still requires the user's review; only remove
+            // text/warning when the exact restored portion is confirmed.
+            else -> Unit
         }
-        mutableState.value = current.copy(draftText = draft, draftNeedsReview = false)
         restoredCommandDraft = null
     }
 
@@ -721,7 +724,7 @@ open class QuestionChatOwner(
             current.pendingCommand != null && current.pendingCommand.message == null &&
             current.pendingCommand.phase != QuestionChatCommandPhase.IN_FLIGHT &&
             (current.session.snapshot.state !in setOf(QuestionChatState.GENERATING, QuestionChatState.STOPPING) ||
-                current.pendingCommand.targetTurnId != turnId(current.session.snapshot))) {
+                current.pendingCommand.targetUserMessageCount?.let { userMessageCount(current.session.snapshot) > it } == true)) {
             discardPendingCommand()
         }
     }

@@ -146,6 +146,10 @@ export class QuestionChatRuntimeError extends Error {
   }
 }
 
+class QuestionChatPreflightRejectedError extends QuestionChatRuntimeError {
+  constructor() { super("runtime_failure", "Pi rejected the Question Chat turn before acceptance."); }
+}
+
 export class PiQuestionChatRuntimeAdapter {
   private readonly agentDir: string;
   private readonly createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
@@ -305,7 +309,7 @@ export class PiQuestionChatRuntimeAdapter {
         }
       }
       try {
-        this.recoveryStore.remove(requestId);
+        if (runtimeDir) this.recoveryStore.remove(requestId);
       } catch {
         // Never follow an unsafe path while handling the original failure.
       }
@@ -433,6 +437,7 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
   private readonly forkOutcomes = new Map<string, "final" | "stopped" | "interrupted">();
   private readonly liveToolActivities = new Map<string, QuestionChatToolActivity>();
   private commandReceipts: QuestionChatRecoveryCommand[];
+  private readonly acceptedInMemory = new Set<string>();
 
   constructor(
     private readonly initialSnapshot: QuestionChatSnapshot,
@@ -499,6 +504,7 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
       await turn.accepted;
     } catch (error) {
       void turn.completion.catch(() => undefined);
+      if (error instanceof QuestionChatPreflightRejectedError) this.rejectDurableCommand(receipt);
       throw error;
     } finally {
       this.turnStarting = false;
@@ -557,30 +563,31 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
     try {
       await this.session.abort();
     } catch (error) {
+      this.rejectDurableCommand(receipt);
       this.stopRequested = false;
       this.emit({ type: "lifecycle", state: "generating" });
       throw error;
     }
-    this.acceptDurableCommand(receipt);
+    if (!this.terminated) this.acceptDurableCommand(receipt);
     return { status: "accepted", clientCommandId: input.clientCommandId };
   }
 
   private replayDurableCommand(kind: "send" | "stop", input: { clientCommandId: string }): QuestionChatRecoveryCommand | undefined {
-    this.commandReceipts = this.commandReceipts.filter((command) => command.expiresAt > Date.now());
+    this.pruneDurableCommands();
     const hash = createHash("sha256").update(input.clientCommandId).digest("hex");
     const retained = this.commandReceipts.find((command) => command.commandHash === hash);
     if (!retained) return undefined;
     if (retained.kind !== kind || retained.fingerprint !== runtimeCommandFingerprint(kind, input)) {
       throw new QuestionChatRuntimeError("duplicate_command", "This command ID was already used for different Question Chat input.");
     }
-    if (retained.state !== "accepted") {
+    if (retained.state !== "accepted" && !this.acceptedInMemory.has(retained.commandHash)) {
       throw new QuestionChatRuntimeError("invalid_command", "This command may have been sent before runtime reload. Check the transcript before sending again.");
     }
     return retained;
   }
 
   private beginDurableCommand(kind: "send" | "stop", input: { clientCommandId: string }, mode?: "turn" | "steer"): QuestionChatRecoveryCommand {
-    this.commandReceipts = this.commandReceipts.filter((command) => command.expiresAt > Date.now());
+    this.pruneDurableCommands();
     // Never evict unexpired execution receipts to make space: forgetting one
     // would allow an accepted command to execute twice after reload.
     if (this.commandReceipts.length >= 256) throw runtimeCommandCapacityError();
@@ -597,7 +604,30 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
   private acceptDurableCommand(receipt: QuestionChatRecoveryCommand): void {
     receipt.state = "accepted";
     receipt.expiresAt = Date.now() + 5 * 60_000;
-    this.persistSequence(this.sequence, this.commandReceipts);
+    this.acceptedInMemory.add(receipt.commandHash);
+    try {
+      this.persistSequence(this.sequence, this.commandReceipts);
+    } catch {
+      // Execution is accepted even if its outcome metadata could not be saved.
+      // Keep the durable write-ahead disposition uncertain; subsequent event
+      // sequence writes must not retry the failed accepted-outcome mutation.
+      receipt.state = "pending";
+      console.warn("[pi-postbox] Could not persist Question Chat acceptance; recovery will require transcript review.");
+    }
+  }
+
+  private rejectDurableCommand(receipt: QuestionChatRecoveryCommand): void {
+    this.commandReceipts = this.commandReceipts.filter((command) => command !== receipt);
+    this.acceptedInMemory.delete(receipt.commandHash);
+    if (this.terminated) return;
+    try { this.persistSequence(this.sequence, this.commandReceipts); }
+    catch { console.warn("[pi-postbox] Could not persist Question Chat rejection; recovery will require transcript review."); }
+  }
+
+  private pruneDurableCommands(): void {
+    this.commandReceipts = this.commandReceipts.filter((command) => command.expiresAt > Date.now());
+    const retained = new Set(this.commandReceipts.map((command) => command.commandHash));
+    for (const hash of this.acceptedInMemory) if (!retained.has(hash)) this.acceptedInMemory.delete(hash);
   }
 
   subscribe(listener: (event: QuestionChatEvent) => void): () => void {
@@ -624,7 +654,7 @@ class ManagedQuestionChatRuntime implements QuestionChatRuntime {
         if (notified) return;
         notified = true;
         if (disposition === "started" || disposition === "queued") accept();
-        else reject(new QuestionChatRuntimeError("runtime_failure", "Pi rejected the Question Chat turn before acceptance."));
+        else reject(new QuestionChatPreflightRejectedError());
       }
     });
     void completion.then(
