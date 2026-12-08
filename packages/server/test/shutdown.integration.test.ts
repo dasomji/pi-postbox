@@ -5,12 +5,14 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { createPostboxApp } from "../src/app.js";
 import { createRuntimeBuildId } from "../src/runtimeIdentity.js";
+import { SessionStore } from "../src/services/sessionStore.js";
 
 const cleanups: Array<() => void | Promise<unknown>> = [];
 afterEach(async () => {
@@ -53,7 +55,47 @@ function send(socket: WebSocket, message: ExtensionClientMessage): Promise<Exten
   return response.then(([raw]) => JSON.parse(raw.toString()));
 }
 
+async function openSilentExtension(url: string): Promise<Socket> {
+  const address = new URL(url);
+  const peer = createConnection({ host: address.hostname, port: Number(address.port) });
+  cleanups.push(() => peer.destroy());
+  await within(once(peer, "connect"), 5_000, "raw extension connection");
+  const upgraded = new Promise<string>((resolve, reject) => {
+    let response = "";
+    const onData = (chunk: Buffer) => {
+      response += chunk.toString("latin1");
+      if (!response.includes("\r\n\r\n")) return;
+      peer.off("data", onData);
+      resolve(response);
+    };
+    peer.on("data", onData);
+    peer.once("error", reject);
+  });
+  peer.write([
+    "GET /api/extension/ws HTTP/1.1", `Host: ${address.host}`,
+    "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "", ""
+  ].join("\r\n"));
+  expect(await within(upgraded, 5_000, "raw extension upgrade")).toMatch(/^HTTP\/1\.1 101 /);
+  // Consume bytes but never send a WebSocket close-frame reply, as with a lost
+  // or sleeping remote peer. A normal ws client would reply automatically.
+  peer.resume();
+  return peer;
+}
+
 describe("server shutdown with live clients", () => {
+  it("closes promptly when a raw upgraded extension peer never answers the close frame", async () => {
+    const root = await temporaryProfile();
+    const app = await createPostboxApp({ databasePath: join(root, "postbox.sqlite") });
+    cleanups.push(() => app.close());
+    const url = await app.listen({ host: "127.0.0.1", port: 0 });
+    const peer = await openSilentExtension(url);
+    const peerClosed = once(peer, "close");
+    await within(Promise.all([app.close(), peerClosed]), 2_000, "silent extension shutdown");
+    expect(app.websocketServer.clients.size).toBe(0);
+    expect(existsSync(join(root, "postbox.sqlite-wal"))).toBe(false);
+  });
+
   it("drains state/Chat SSE, pending Chat HTTP and extension waits before closing SQLite", async () => {
     const root = await temporaryProfile();
     const databasePath = join(root, "postbox.sqlite");
@@ -106,12 +148,19 @@ describe("server shutdown with live clients", () => {
     const reopened = new Database(databasePath);
     try {
       expect(reopened.prepare("SELECT status FROM questions WHERE question_id = ?").get("shutdown-question")).toEqual({ status: "pending" });
+      const session = reopened.prepare("SELECT disconnected_at, shutdown_at FROM sessions WHERE session_id = ?").get("shutdown-session") as { disconnected_at: string | null; shutdown_at: string | null };
+      expect(session.disconnected_at).toEqual(expect.any(String));
+      expect(Number.isFinite(Date.parse(session.disconnected_at!))).toBe(true);
+      expect(session.shutdown_at).toBeNull();
+      const restoredSessions = new SessionStore(reopened, Date.now, { staleAfterMs: 30_000, offlineAfterMs: 120_000 });
+      expect(restoredSessions.hasOfflineLease({ harness: "pi", ownerId: "shutdown-owner" })).toBe(true);
+      restoredSessions.close();
     } finally {
       reopened.close();
     }
   });
 
-  it.each(["SIGTERM", "SIGINT", "admin"] as const)("built serve exits cleanly on %s with SSE still connected", async (trigger) => {
+  it.each(["SIGTERM", "SIGINT", "admin"] as const)("built serve exits cleanly on %s with SSE and a silent upgraded peer", async (trigger) => {
     const root = await temporaryProfile();
     const databasePath = join(root, "postbox.sqlite");
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("PI_POSTBOX_")));
@@ -145,12 +194,14 @@ describe("server shutdown with live clients", () => {
       profile: { kind: "development", id: "development:0123456789abcdef" },
       instance: { buildId: health.buildId, url: `${url}/` } });
     const { ended: streamEnded } = await openStream(`${url}/api/state/events`);
+    const silentPeer = await openSilentExtension(url);
+    const peerClosed = once(silentPeer, "close");
     if (trigger === "admin") {
       expect((await fetch(`${url}/admin/shutdown`, { method: "POST" })).status).toBe(202);
     } else {
       expect(child.kill(trigger)).toBe(true);
     }
-    const [result] = await within(Promise.all([exited, streamEnded]), 4_000, `built server ${trigger}\n${output}`);
+    const [result] = await within(Promise.all([exited, streamEnded, peerClosed]), 4_000, `built server ${trigger}\n${output}`);
     expect(result, output).toEqual({ code: 0, signal: null });
     expect(existsSync(join(root, "active-local", "server.json"))).toBe(false);
     expect(existsSync(`${databasePath}-wal`)).toBe(false);

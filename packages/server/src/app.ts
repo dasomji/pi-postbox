@@ -207,7 +207,8 @@ export async function createPostboxApp(options: CreatePostboxAppOptions = {}): P
     shuttingDown = true;
     if (expiryTimer) clearInterval(expiryTimer);
     // Release HTTP Chat commands awaiting the extension before server.close().
-    // SSE routes and @fastify/websocket also drain their connections in preClose.
+    // SSE routes drain separately; the WebSocket hook below also waits for each
+    // extension's disconnect bookkeeping while SQLite is still open.
     questionChatRelay.close();
   });
 
@@ -264,7 +265,28 @@ export async function createPostboxApp(options: CreatePostboxAppOptions = {}): P
     return reply.code(403).send({ error: "forbidden_origin", message: "Cross-origin state-changing requests are not allowed." });
   });
 
-  await app.register(websocket, { options: { maxPayload: options.websocketMaxPayloadBytes ?? 2 * 1024 * 1024 } });
+  await app.register(websocket, {
+    options: { maxPayload: options.websocketMaxPayloadBytes ?? 2 * 1024 * 1024 },
+    preClose: async () => {
+      const server = app.websocketServer;
+      // Stop accepting upgrades before taking the client snapshot. Unlike the
+      // default hook, wait for socket close handlers before onClose closes DB.
+      const serverClosed = new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      });
+      const clientsClosed = [...server.clients].map((client) => new Promise<void>((resolve) => {
+        // A sleeping/offline peer cannot answer a close frame. Bound that grace
+        // period well below the CLI's overall five-second shutdown deadline.
+        const deadline = setTimeout(() => client.terminate(), 250);
+        client.once("close", () => {
+          clearTimeout(deadline);
+          resolve();
+        });
+        client.close(1001, "Server shutting down");
+      }));
+      await Promise.all([serverClosed, ...clientsClosed]);
+    }
+  });
   await registerSettingsRoutes(app, settingsStore, options.loadChatModels);
   await registerStateRoutes(app, getSnapshot);
   await registerSseRoutes(app, broadcaster);

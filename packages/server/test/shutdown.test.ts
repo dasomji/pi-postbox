@@ -1,5 +1,38 @@
 import { describe, expect, it, vi } from "vitest";
+import Fastify from "fastify";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import type WebSocket from "ws";
 import { createShutdownHandler, SHUTDOWN_TIMEOUT_MS } from "../src/shutdown.js";
+import { QuestionChatRelay } from "../src/services/questionChatRelay.js";
+import { trackSseConnections } from "../src/services/sseConnections.js";
+
+describe("late transports during shutdown", () => {
+  it("ends an SSE response registered after the preClose drain", async () => {
+    const app = Fastify();
+    const trackConnection = trackSseConnections(app);
+    await app.ready();
+    await app.close();
+    const response = new ServerResponse(new IncomingMessage(new Socket()));
+    const cleanup = vi.fn();
+    trackConnection(response, cleanup);
+    expect(response.writableEnded).toBe(true);
+    expect(cleanup).toHaveBeenCalledOnce();
+  });
+
+  it("does not rebind an extension to a closed Question Chat relay", () => {
+    const relay = new QuestionChatRelay();
+    const socket = { readyState: 1, send: vi.fn() } as unknown as WebSocket;
+    relay.close();
+    relay.bind("session", "connection", socket);
+    expect(relay.restore("connection", "session", "fresh", {
+      requestId: "question", state: "ready", forkKind: "fresh",
+      model: { id: "test/model", source: "postbox-settings" },
+      sequence: 0, messages: [], tools: []
+    })).toBe(false);
+    expect(socket.send).not.toHaveBeenCalled();
+  });
+});
 
 describe("bounded CLI shutdown", () => {
   it("shares one close operation across shutdown requests and clears the deadline", async () => {
