@@ -3,8 +3,8 @@
 Start with the [install guide](../../apps/android/README.md) and
 [verification contract](verify.md). The app is independent of npm release identity:
 read `versionName`/`versionCode` in `app/build.gradle.kts` and the protocol package
-before reporting compatibility. Currently those are Android **0.6.3 (20)** and
-protocol **0.1.12**. A root npm patch does not automatically bump the APK.
+before reporting compatibility. Currently those are Android **0.6.4 (21)** and
+protocol **0.1.13**. A root npm patch does not automatically bump the APK.
 
 ## Generated boundary and temporary Chat state
 
