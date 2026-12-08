@@ -72,24 +72,60 @@ class StateStreamLivenessTest {
         } finally { fixture.stream.close(); runCurrent() }
     }
 
-    @Test fun healthyLegacyProbeDisarmsUntilANamedHeartbeatArrives() = runTest {
+    @Test fun legacyCommentsKeepFullLivenessProtectionWithoutHealthProbes() = runTest {
+        val fixture = Fixture(this)
+        try {
+            fixture.start(); fixture.call.state(); fixture.call.comment(); runCurrent()
+            repeat(12) {
+                advanceTimeBy(15_000)
+                fixture.call.comment(); runCurrent()
+            }
+            assertEquals(1, fixture.calls.size)
+            assertEquals(0, fixture.probes)
+            assertTrue(fixture.seen.last() is PostboxStateStreamStatus.Connected)
+            advanceTimeBy(44_999); runCurrent(); assertFalse(fixture.call.cancelled)
+            advanceTimeBy(1); runCurrent()
+            assertTrue(fixture.call.cancelled)
+            assertTrue(fixture.seen.last() is PostboxStateStreamStatus.Reconnecting)
+            assertEquals(0, fixture.probes)
+        } finally { fixture.stream.close(); runCurrent() }
+    }
+
+    @Test fun misclassifiedSilentServerReconnectsAfterBoundedLegacyGraceEvenWithStateActivity() = runTest {
         val fixture = Fixture(this)
         try {
             fixture.start(); fixture.call.state(); runCurrent()
             advanceTimeBy(45_000); runCurrent()
             assertEquals(1, fixture.probes)
-            repeat(3) {
-                advanceTimeBy(60_000)
-                fixture.call.line(": legacy keepalive"); fixture.call.line(""); runCurrent()
-            }
-            assertEquals(1, fixture.calls.size)
-            assertFalse(fixture.call.cancelled)
             assertTrue(fixture.seen.last() is PostboxStateStreamStatus.Connected)
-            fixture.call.heartbeat(); runCurrent()
+            // State traffic cannot indefinitely renew an already granted exemption.
+            advanceTimeBy(120_000); fixture.call.state(); runCurrent()
+            advanceTimeBy(59_999); runCurrent(); assertFalse(fixture.call.cancelled)
+            advanceTimeBy(1); runCurrent(); assertTrue(fixture.call.cancelled)
+            assertEquals(1, fixture.probes)
+            advanceTimeBy(1_000); runCurrent()
+            assertEquals(2, fixture.calls.size)
+            fixture.call.state(); fixture.call.heartbeat(); runCurrent()
             advanceTimeBy(45_000); runCurrent()
             assertTrue(fixture.call.cancelled)
             assertEquals(1, fixture.probes)
         } finally { fixture.stream.close(); runCurrent() }
+    }
+
+    @Test fun heartbeatOrCommentEndsTheLegacyGraceAndRestoresTheSilenceBound() = runTest {
+        for (comment in listOf(false, true)) {
+            val fixture = Fixture(this)
+            try {
+                fixture.start(); fixture.call.state(); runCurrent()
+                advanceTimeBy(45_000); runCurrent()
+                assertEquals(1, fixture.probes)
+                if (comment) fixture.call.comment() else fixture.call.heartbeat()
+                runCurrent()
+                advanceTimeBy(45_000); runCurrent()
+                assertTrue(fixture.call.cancelled)
+                assertEquals(1, fixture.probes)
+            } finally { fixture.stream.close(); runCurrent() }
+        }
     }
 
     @Test fun failedOrHungLegacyProbeEntersReconnectWithoutFlappingDuringProbe() = runTest {
@@ -140,23 +176,25 @@ class StateStreamLivenessTest {
         assertEquals(1, closing.calls.size)
     }
 
-    @Test fun heartbeatsCannotExtendInitialStateDeadlineAndUnknownEventsAreNotActivity() = runTest {
-        val fixture = Fixture(this)
-        try {
-            fixture.start()
-            repeat(3) {
-                advanceTimeBy(15_000)
-                fixture.call.heartbeat(); runCurrent()
-            }
-            assertTrue(fixture.call.cancelled)
-            assertEquals(0, fixture.probes)
-        } finally { fixture.stream.close(); runCurrent() }
+    @Test fun keepalivesCannotExtendInitialStateDeadlineAndUnknownEventsAreNotActivity() = runTest {
+        for (comment in listOf(false, true)) {
+            val fixture = Fixture(this)
+            try {
+                fixture.start()
+                repeat(3) {
+                    advanceTimeBy(15_000)
+                    if (comment) fixture.call.comment() else fixture.call.heartbeat()
+                    runCurrent()
+                }
+                assertTrue(fixture.call.cancelled)
+                assertEquals(0, fixture.probes)
+            } finally { fixture.stream.close(); runCurrent() }
+        }
 
         val unknown = Fixture(this)
         try {
             unknown.start(); unknown.call.state(); unknown.call.heartbeat(); runCurrent()
             advanceTimeBy(30_000)
-            unknown.call.line(": keepalive")
             unknown.call.line("event: unknown"); unknown.call.line("data: {}"); unknown.call.line("")
             runCurrent()
             advanceTimeBy(15_000); runCurrent()
@@ -279,6 +317,7 @@ private class FakeStateCall : StateStreamCall, StateStreamResponse {
     override fun cancel() { cancelled = true; lines.close(IOException("Cancelled")) }
     override fun close() { closed = true }
     fun line(value: String) { lines.trySend(value).getOrThrow() }
+    fun comment() { line(": keepalive"); line("") }
     fun heartbeat() { line("event: heartbeat"); line("data: {}"); line("") }
     fun state() { line("event: state"); line("data: $snapshotJson"); line("") }
 }

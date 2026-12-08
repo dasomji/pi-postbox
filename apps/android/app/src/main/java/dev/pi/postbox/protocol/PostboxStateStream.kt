@@ -53,10 +53,7 @@ class OkHttpPostboxStateStream internal constructor(
     ) : this(
         baseUrl, { OkHttpStateStreamCall(client, it) }, reconnectDelayMs, compatibilityGate,
         dispatcher, monotonicTimeMs,
-        probeHealth = {
-            val health = OkHttpPostboxProtocolClient(baseUrl, compatibilityGate = compatibilityGate).fetchHealth()
-            if (!health.ok || health.service != "pi-postbox") throw IOException("Invalid Postbox health")
-        }
+        probeHealth = stateStreamHealthProbe(baseUrl, client, compatibilityGate)
     )
     private val eventsUrl: HttpUrl = baseUrl.toPostboxBaseUrl().withPathSegments(listOf("api", "state", "events"))
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -185,7 +182,7 @@ class OkHttpPostboxStateStream internal constructor(
                         eventName = null
                         return
                     }
-                    if (eventName == "heartbeat") watchdog.onHeartbeat()
+                    if (eventName == "heartbeat") watchdog.onKeepalive()
                     if (eventName == null || eventName == "state") {
                         val stateJson = dataLines.joinToString(separator = "\n")
                         val decoded = runCatching {
@@ -216,7 +213,7 @@ class OkHttpPostboxStateStream internal constructor(
                     currentCoroutineContext().ensureActive()
                     when {
                         line.isEmpty() -> dispatchEvent()
-                        line.startsWith(":") -> Unit
+                        line.startsWith(":") -> watchdog.onKeepalive()
                         line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
                         line.startsWith("data:") -> dataLines += line.removePrefix("data:").trimStart()
                     }
@@ -255,9 +252,23 @@ private data class StreamReadResult(
     val mismatch: ProtocolMismatch? = null
 )
 
+/** Reuse the stream's pool/dispatcher, including its HTTP/2 connection where available. */
+internal fun stateStreamHealthProbe(
+    baseUrl: String,
+    client: OkHttpClient,
+    compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate()
+): suspend () -> Unit {
+    val protocolClient = OkHttpPostboxProtocolClient(baseUrl, client, compatibilityGate)
+    return {
+        val health = protocolClient.fetchHealth()
+        if (!health.ok || health.service != "pi-postbox") throw IOException("Invalid Postbox health")
+    }
+}
+
 private fun defaultStateStreamHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(5, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.SECONDS)
     .writeTimeout(5, TimeUnit.SECONDS)
     .callTimeout(0, TimeUnit.SECONDS)
+    .pingInterval(15, TimeUnit.SECONDS)
     .build()

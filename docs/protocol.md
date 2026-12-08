@@ -39,14 +39,23 @@ Dynamic `/api/*` responses declare `Cache-Control: no-store`. Eligible non-strea
 The state stream's `heartbeat` is a transport liveness event with only
 `protocolVersion` in its JSON data. It does not change Question state. Clients
 ignore unknown named events; older web and Android clients keep consuming `state`
-without parsing heartbeats. After observing heartbeats, the web and Android clients treat 45
-seconds without a `state` or `heartbeat` event as a stream failure, closes that
-subscription and use the normal reconnect/snapshot recovery path. Android tracks
-activity with a monotonic clock, independently for each configured server. If state arrived
-but no heartbeat has been observed, the client first probes health with a four-second
-deadline. A healthy response identifies a legacy comment-only server and disarms
-inactivity detection for that subscription. A later heartbeat re-enables it. The
-initial state must still arrive within 45 seconds, even if heartbeats arrive first.
+without parsing heartbeats. After observing heartbeats, clients treat 45 seconds
+without activity as a stream failure, close that subscription and use the normal
+reconnect/snapshot recovery path. Android tracks compatible state events, named
+heartbeats and SSE comment lines with a monotonic clock per configured server;
+legacy comment-only servers retain full silence detection. The web EventSource API
+does not expose comments: when state arrived but no heartbeat has been observed,
+it probes health with a four-second deadline, disarms inactivity detection on a
+healthy response and re-enables it on a later heartbeat.
+
+Android probes health only if neither heartbeat nor comment has been observed,
+using the stream's own OkHttpClient and a four-second whole-response deadline.
+A healthy response grants at most three minutes before a forced reconnect, even
+if state events arrive during that grace. A later heartbeat or comment restores
+the 45-second bound immediately. This bounds a false legacy classification when
+health succeeds over another socket while the original stream is half-open.
+The default Android client also sends HTTP/2 pings every 15 seconds. The initial
+state must still arrive within 45 seconds, even if keepalives arrive first.
 An outage retains pending Questions and answer drafts while disabling delivery for
 the affected server until fresh compatible state returns; connected peers remain usable. This additive
 transport event does not change the snapshot schemas or generated Android contract.

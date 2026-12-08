@@ -28,12 +28,18 @@ An emulator uses `10.0.2.2` for the host; a real device needs its reachable Tail
 HTTPS URL. Loopback health is not proof of phone reachability.
 
 Each dashboard state subscription owns a monotonic 45-second liveness watchdog.
-Both compatible `state` events and named `heartbeat` events reset activity; comments
-and unknown events do not. Heartbeats cannot extend the initial-state deadline.
-On silence after state but before any heartbeat, probe `/healthz` with a four-second
-whole-response deadline. A healthy compatible response disarms the watchdog for
-that legacy subscription; a later heartbeat re-arms it. Health/protocol versions
-alone do not advertise heartbeat support. Timeout cancels only that server's OkHttp
+Compatible `state` events, named `heartbeat` events and SSE comment lines reset
+activity; unknown named events do not. Keepalives cannot extend the initial-state
+deadline. Once either a heartbeat or comment has been observed, 45 seconds of silence
+cancels the subscription, including on legacy comment-only servers. If state has
+arrived but neither keepalive form has been observed, probe `/healthz` through the
+stream's own OkHttpClient with a four-second whole-response deadline. A healthy
+compatible response grants a three-minute grace period, then forces a reconnect;
+state events cannot extend that grace. A heartbeat or comment immediately restores
+the 45-second bound. Health success can use another socket/path and does not prove
+the old stream is alive; it must never exempt a silent subscription forever.
+Health/protocol versions alone do not advertise heartbeat support. The default
+client also sends HTTP/2 pings every 15 seconds. Timeout cancels only that server's OkHttp
 call and follows its reconnect path: Submit/Cancel stay disabled for that server,
 its pending Questions/drafts stay visible, and peers remain usable. Close/restart
 must cancel both watchdog and probe; late probes cannot change a new subscription.

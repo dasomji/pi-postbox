@@ -19,8 +19,8 @@ internal class StateStreamWatchdog(
     private val openedAt = monotonicTimeMs()
     private var lastActivityAt = openedAt
     private var receivedState = false
-    private var sawHeartbeat = false
-    private var legacy = false
+    private var sawKeepalive = false
+    private var legacyDeadline: Long? = null
     private var closed = false
     private var observation = 0L
     private var job: Job? = null
@@ -33,10 +33,10 @@ internal class StateStreamWatchdog(
         observeActivity()
     }
 
-    fun onHeartbeat() = synchronized(lock) {
+    fun onKeepalive() = synchronized(lock) {
         if (closed) return@synchronized
-        sawHeartbeat = true
-        legacy = false
+        sawKeepalive = true
+        legacyDeadline = null
         observeActivity()
     }
 
@@ -49,14 +49,14 @@ internal class StateStreamWatchdog(
     private fun arm() {
         val observed = ++observation
         job?.cancel()
-        if (legacy && receivedState) return
-        val deadline = (if (receivedState) lastActivityAt else openedAt) + SILENCE_TIMEOUT_MS
+        val deadline = legacyDeadline
+            ?: (if (receivedState) lastActivityAt else openedAt) + SILENCE_TIMEOUT_MS
         job = scope.launch {
             // Use the monotonic deadline even when dispatch was delayed (e.g. device resume).
             delay((deadline - monotonicTimeMs()).coerceAtLeast(0))
             val probe = synchronized(lock) {
                 if (closed || observed != observation) return@launch
-                receivedState && !sawHeartbeat
+                receivedState && !sawKeepalive && legacyDeadline == null
             }
             val healthyLegacy = if (probe) {
                 try {
@@ -68,9 +68,15 @@ internal class StateStreamWatchdog(
                 }
             } else false
             synchronized(lock) {
-                // A late probe must never disarm a heartbeat-capable or replaced subscription.
+                // A late probe cannot exempt a subscription that has since shown keepalives.
                 if (closed || observed != observation) return@launch
-                if (healthyLegacy) legacy = true else {
+                if (healthyLegacy) {
+                    // Health can succeed on a different socket/path. Never exempt a silent
+                    // subscription forever, even if subsequent state events arrive.
+                    legacyDeadline = monotonicTimeMs() + LEGACY_RECONNECT_MS
+                    job = null
+                    arm()
+                } else {
                     closed = true
                     onTimeout()
                 }
@@ -88,5 +94,6 @@ internal class StateStreamWatchdog(
     companion object {
         const val SILENCE_TIMEOUT_MS = 45_000L
         const val LEGACY_PROBE_TIMEOUT_MS = 4_000L
+        const val LEGACY_RECONNECT_MS = 180_000L
     }
 }
