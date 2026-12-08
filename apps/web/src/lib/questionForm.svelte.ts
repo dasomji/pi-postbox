@@ -27,8 +27,9 @@ export interface QuestionForm {
 
 export function createQuestionForm(request: AskRequestSnapshot, isMock = false): QuestionForm {
   let currentRequest = request;
-  let selected = $state<string[]>([]);
-  let note = $state("");
+  let draft = $state(isMock
+    ? { revision: request.revision, selected: [] as string[], note: "" }
+    : store.questionDraft(request));
   let error = $state<string | undefined>(undefined);
   let deliveryError = $state(false);
   let done = $state<string | undefined>(undefined);
@@ -45,10 +46,10 @@ export function createQuestionForm(request: AskRequestSnapshot, isMock = false):
   function toggle(value: string): void {
     done = undefined;
     if (currentRequest.mode === "single") {
-      selected = [value];
+      draft.selected = [value];
       return;
     }
-    selected = selected.includes(value) ? selected.filter((item) => item !== value) : [...selected, value];
+    draft.selected = draft.selected.includes(value) ? draft.selected.filter((item) => item !== value) : [...draft.selected, value];
   }
 
   async function resolveVia(action: () => Promise<void>, fallback: string): Promise<void> {
@@ -63,6 +64,7 @@ export function createQuestionForm(request: AskRequestSnapshot, isMock = false):
     store.beginLocalResolve(currentRequest.requestId);
     try {
       await action();
+      store.discardQuestionDraft(currentRequest.requestId);
       await store.refresh();
       store.routeAfterRequestResolved();
     } catch (caught) {
@@ -81,9 +83,9 @@ export function createQuestionForm(request: AskRequestSnapshot, isMock = false):
   }
 
   function submit(): void {
-    if (selected.length === 0) return;
+    if (draft.selected.length === 0) return;
     if (isMock) {
-      done = `Mock submit · ${labelFor(selected)}${note.trim() ? ` · note: "${note.trim()}"` : ""}`;
+      done = `Mock submit · ${labelFor(draft.selected)}${draft.note.trim() ? ` · note: "${draft.note.trim()}"` : ""}`;
       return;
     }
     void resolveVia(async () => {
@@ -92,8 +94,8 @@ export function createQuestionForm(request: AskRequestSnapshot, isMock = false):
       const minimumStampTime = new Promise((resolve) => setTimeout(resolve, 900));
       await postJson(`/api/requests/${encodeURIComponent(currentRequest.requestId)}/answer`, {
         expectedRevision: currentRequest.revision,
-        selectedValues: selected,
-        note: note.trim() || undefined
+        selectedValues: draft.selected,
+        note: draft.note.trim() || undefined
       });
       await minimumStampTime;
     }, "Unable to submit answer");
@@ -105,20 +107,20 @@ export function createQuestionForm(request: AskRequestSnapshot, isMock = false):
       return;
     }
     void resolveVia(
-      () => postJson(`/api/requests/${encodeURIComponent(currentRequest.requestId)}/cancel`, { note: note.trim() || undefined }),
+      () => postJson(`/api/requests/${encodeURIComponent(currentRequest.requestId)}/cancel`, { note: draft.note.trim() || undefined }),
       "Unable to cancel request"
     );
   }
 
   return {
     get selected() {
-      return selected;
+      return draft.selected;
     },
     get note() {
-      return note;
+      return draft.note;
     },
     set note(value: string) {
-      note = value;
+      draft.note = value;
     },
     get error() {
       return deliveryError ? deliveryUnavailable() : error;
@@ -130,15 +132,19 @@ export function createQuestionForm(request: AskRequestSnapshot, isMock = false):
       return busy;
     },
     get canSubmit() {
-      return selected.length > 0 && !busy && !deliveryUnavailable();
+      return draft.selected.length > 0 && !busy && !deliveryUnavailable();
     },
     get deliveryUnavailable() {
       return deliveryUnavailable();
     },
     updateRequest(nextRequest) {
-      if (nextRequest.requestId === currentRequest.requestId) currentRequest = nextRequest;
+      if (nextRequest.requestId !== currentRequest.requestId) return;
+      if (nextRequest.revision !== currentRequest.revision) {
+        draft = isMock ? { revision: nextRequest.revision, selected: [], note: "" } : store.questionDraft(nextRequest);
+      }
+      currentRequest = nextRequest;
     },
-    isSelected: (value: string) => selected.includes(value),
+    isSelected: (value: string) => draft.selected.includes(value),
     toggle,
     submit,
     cancel

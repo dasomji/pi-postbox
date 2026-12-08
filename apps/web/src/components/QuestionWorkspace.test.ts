@@ -100,6 +100,27 @@ function chatBoundary(requestId = REQUEST.requestId, alreadyRunning = false, act
 }
 
 describe("outage-safe Question workspace", () => {
+  it.each(["connected", "offline"])("keeps the answer draft through queue navigation while %s", async (connection) => {
+    vi.stubGlobal("matchMedia", () => mediaController(false).query);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ status: "unavailable", error: { code: "chat_not_started", message: "Not started" } })));
+    store.applyStateSnapshot({ timestamp: REQUEST.createdAt, sessions: [], requests: [REQUEST] });
+    store.connection = connection === "connected"
+      ? { status: "connected", health: createHealthResponse({ startedAtMs: 1_000 }) }
+      : { status: "unavailable", message: "Offline" };
+    store.selectRequest(REQUEST.requestId);
+    render(MainView);
+    await fireEvent.click(screen.getByRole("radio", { name: "Path A" }));
+    await fireEvent.click(screen.getByRole("button", { name: "+ Add a note" }));
+    await fireEvent.input(screen.getByRole("textbox"), { target: { value: "Keep this note" } });
+    store.clearSelection();
+    await tick();
+    expect(screen.getByText("Questions waiting for you")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: /^Which path should we take/ }));
+    expect((screen.getByRole("radio", { name: "Path A" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("Keep this note");
+    expect((screen.getByRole("button", { name: "Submit" }) as HTMLButtonElement).disabled).toBe(connection === "offline");
+  });
+
   it("keeps Connected and delivery enabled during a slow recovery body with newer live state", async () => {
     vi.useFakeTimers();
     const health = createHealthResponse({ startedAtMs: 1_000 });

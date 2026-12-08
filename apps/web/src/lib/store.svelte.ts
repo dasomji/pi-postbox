@@ -38,7 +38,30 @@ export function comparePendingRequests(a: AskRequestSnapshot, b: AskRequestSnaps
   return Date.parse(a.createdAt) - Date.parse(b.createdAt);
 }
 
+export interface QuestionDraft {
+  revision: number;
+  selected: string[];
+  note: string;
+}
+
 export class PostboxStore {
+  // Tab-local answer drafts only; Question Chat state never enters this cache.
+  private readonly questionDrafts = new Map<string, QuestionDraft>();
+
+  questionDraft(request: AskRequestSnapshot): QuestionDraft {
+    let draft = this.questionDrafts.get(request.requestId);
+    if (!draft || draft.revision !== request.revision) {
+      const fresh = $state<QuestionDraft>({ revision: request.revision, selected: [], note: "" });
+      draft = fresh;
+      if (request.status === "pending") this.questionDrafts.set(request.requestId, draft);
+    }
+    return draft;
+  }
+
+  discardQuestionDraft(requestId: string): void {
+    this.questionDrafts.delete(requestId);
+  }
+
   /**
    * Requests this tab is resolving itself. Their snapshot transition to a terminal
    * status must not auto-deselect, so the local answer flow keeps its delivered-stamp
@@ -227,6 +250,12 @@ export class PostboxStore {
       : undefined;
 
     if (previouslySelectedRequest && !this.displayedRequest) this.displayedRequest = previouslySelectedRequest;
+    for (const [requestId, draft] of this.questionDrafts) {
+      const request = next.requests.find((entry) => entry.requestId === requestId);
+      if (!request || request.status !== "pending" || request.revision !== draft.revision) {
+        this.questionDrafts.delete(requestId);
+      }
+    }
     this.snapshot = { status: "ready", data: next };
     this.syncing = false;
     if (this.lastHealth) this.connection = { status: "connected", health: this.lastHealth };
