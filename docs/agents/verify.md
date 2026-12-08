@@ -1,6 +1,6 @@
 # Verification contract
 
-Run installs, builds and checks on Coolify with Node 22.19+ and npm 10 (the Node 22 CI toolchain), after `npm ci`. This host currently has npm 12: use `npm exec --yes --package=npm@10.9.4 -- npm <command>` to select npm 10 without changing global configuration. npm 12 changes the JSON shape of `npm pack`, which the existing packaging tests do not support. Its install-script policy also blocks the SQLite native addon; an explicit `npm run install --prefix node_modules/better-sqlite3` builds that addon without changing repository policy.
+Run installs, builds and checks with Node 22.19+ after `npm ci`. Packaging tests support npm 10, 11 and 12, including lifecycle output before the pack JSON and npm 12's name-keyed records. npm 12 can block the SQLite native addon under its install-script policy. If the addon was blocked, explicitly build it with `npm run install --prefix node_modules/better-sqlite3`; this runs that package's install command without changing repository install-script policy. For a global install use the addon's directory inside the installed package as the prefix. Do not silently enable dependency scripts globally or in repository configuration.
 
 | Rung | Exact invocation | Contract |
 | --- | --- | --- |

@@ -1,3 +1,4 @@
+import { parseNpmPackOutput } from "../scripts/npm-pack-output.mjs";
 import { execFile } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join, relative } from "node:path";
@@ -50,22 +51,6 @@ async function findFiles(root: string, predicate: (path: string) => boolean): Pr
   return found;
 }
 
-type NpmPackDryRun = Array<{
-  files?: Array<{ path?: string }>;
-}>;
-
-function parseNpmPackDryRun(stdout: string): NpmPackDryRun {
-  const trimmed = stdout.trim();
-
-  try {
-    return JSON.parse(trimmed) as NpmPackDryRun;
-  } catch {
-    const jsonStart = trimmed.lastIndexOf("\n[");
-    const candidate = jsonStart >= 0 ? trimmed.slice(jsonStart + 1) : trimmed;
-    return JSON.parse(candidate) as NpmPackDryRun;
-  }
-}
-
 async function readDryRunPackPaths(): Promise<string[]> {
   const { stdout } = await execFileAsync("npm", ["pack", "--dry-run", "--json"], {
     cwd: repoRoot,
@@ -77,7 +62,7 @@ async function readDryRunPackPaths(): Promise<string[]> {
     maxBuffer: 10 * 1024 * 1024,
     timeout: 180_000
   });
-  const [pack] = parseNpmPackDryRun(String(stdout));
+  const [pack] = parseNpmPackOutput(String(stdout));
   return (pack.files ?? []).map((file) => String(file.path)).sort();
 }
 

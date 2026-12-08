@@ -25,8 +25,8 @@ test("smoke reports bounded server stderr and preserves the journey error when c
       preload,
       `
       if (process.argv[1]?.endsWith('/dist/cli.js')) {
-        process.stderr.write(Array.from({length:220},(_,i)=>'server diagnostic '+i).join('\\n')+'\\n');
-        if(process.env.SMOKE_TEST_HUGE_LINE) process.stderr.write('huge-line-start'+'é'.repeat(70000)+'huge-line-end\\n');
+        await new Promise(resolve => process.stderr.write(Array.from({length:220},(_,i)=>'server diagnostic '+i).join('\\n')+'\\n', resolve));
+        if(process.env.SMOKE_TEST_HUGE_LINE) await new Promise(resolve => process.stderr.write('huge-line-start'+'é'.repeat(70000)+'huge-line-end\\n', resolve));
         throw Error('injected server startup failure');
       }
       if (process.argv[1]?.endsWith('/smoke-postbox.mjs') && process.env.SMOKE_TEST_CLEANUP_FAILURE) {
