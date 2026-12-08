@@ -1,3 +1,4 @@
+import { parseNpmPackOutput } from "../../../scripts/npm-pack-output.mjs";
 import { execFile } from "node:child_process";
 import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,30 +30,13 @@ function packagePath(value: unknown): string {
   return String(value).replace(/^\.\//, "");
 }
 
-type NpmPackDryRun = Array<{
-  filename?: string;
-  files?: Array<{ path?: string }>;
-}>;
-
-function parseNpmPackDryRun(stdout: string): NpmPackDryRun {
-  const trimmed = stdout.trim();
-
-  try {
-    return JSON.parse(trimmed) as NpmPackDryRun;
-  } catch {
-    const jsonStart = trimmed.lastIndexOf("\n[");
-    const candidate = jsonStart >= 0 ? trimmed.slice(jsonStart + 1) : trimmed;
-    return JSON.parse(candidate) as NpmPackDryRun;
-  }
-}
-
 async function readDryRunPackPaths(): Promise<string[]> {
   const { stdout } = await execFileAsync("npm", ["pack", "--dry-run", "--json"], {
     cwd: process.cwd(),
     maxBuffer: 10 * 1024 * 1024,
     timeout: 120_000
   });
-  const [pack] = parseNpmPackDryRun(String(stdout));
+  const [pack] = parseNpmPackOutput(String(stdout));
   return (pack.files ?? []).map((file) => String(file.path)).sort();
 }
 
@@ -62,7 +46,7 @@ async function packToDirectory(packDestination: string): Promise<string> {
     maxBuffer: 10 * 1024 * 1024,
     timeout: 120_000
   });
-  const [pack] = parseNpmPackDryRun(String(stdout));
+  const [pack] = parseNpmPackOutput(String(stdout));
   expect(pack.filename, "npm pack should report the tarball filename").toEqual(expect.any(String));
   return join(packDestination, String(pack.filename));
 }
@@ -261,7 +245,7 @@ describe("release packaging and operator docs", () => {
         tool: "packed_probe",
         requestId: "packed-chat"
       });
-      expect(binTargetStdout.trim()).toBe(cliPath);
+      expect(binTargetStdout.trim()).toBe(await realpath(cliPath));
       expect(JSON.parse(statusStdout) as Record<string, unknown>).toMatchObject({ availability: "unavailable" });
 
       const publicRoot = join(packageRoot, "packages", "server", "dist", "public");
