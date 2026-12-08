@@ -2,18 +2,19 @@ package dev.pi.postbox.protocol
 
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import kotlin.system.measureTimeMillis
-import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterIsInstance
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -22,6 +23,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PostboxStateStreamTest {
     private val server = MockWebServer()
 
@@ -31,7 +33,7 @@ class PostboxStateStreamTest {
     }
 
     @Test
-    fun stateStreamConsumesInitialAndUpdateEventsAsLatestState() = runBlocking {
+    fun stateStreamConsumesInitialAndUpdateEventsAsLatestState() = runTest {
         val initial = representativeStateJson(
             timestamp = "2026-06-25T12:00:00.000Z",
             requestId = "ask-initial"
@@ -41,7 +43,10 @@ class PostboxStateStreamTest {
             requestId = "ask-update"
         )
         server.enqueue(sseResponse(initial, update))
-        val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString())
+        val stream = OkHttpPostboxStateStream(
+            baseUrl = server.url("/").toString(),
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
         val connectedStates = mutableListOf<PostboxStateStreamStatus.Connected>()
 
         val collection = launch {
@@ -53,9 +58,10 @@ class PostboxStateStreamTest {
 
         try {
             stream.start()
-            withTimeout(2.seconds) { collection.join() }
+            runCurrent()
+            assertTrue("Both state events should have been consumed", collection.isCompleted)
 
-            val request = server.takeRequest(1, TimeUnit.SECONDS) ?: error("Expected SSE state request")
+            val request = server.takeRequest()
             assertEquals("GET", request.method)
             assertEquals("/api/state/events", request.path)
             assertEquals("2026-06-25T12:00:00.000Z", connectedStates[0].latestState.timestamp)
@@ -68,7 +74,7 @@ class PostboxStateStreamTest {
     }
 
     @Test
-    fun stateStreamRecoversFromMalformedSseEventAndConsumesNextValidState() = runBlocking {
+    fun stateStreamRecoversFromMalformedSseEventAndConsumesNextValidState() = runTest {
         val validState = representativeStateJson(
             timestamp = "2026-06-25T12:01:00.000Z",
             requestId = "ask-after-malformed"
@@ -85,7 +91,10 @@ class PostboxStateStreamTest {
                         "data: ${compactJson(validState)}\n\n"
                 )
         )
-        val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString())
+        val stream = OkHttpPostboxStateStream(
+            baseUrl = server.url("/").toString(),
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
         val malformedStatuses = mutableListOf<PostboxStateStreamStatus.Reconnecting>()
         val connectedStates = mutableListOf<PostboxStateStreamStatus.Connected>()
 
@@ -105,12 +114,11 @@ class PostboxStateStreamTest {
 
         try {
             stream.start()
-            withTimeout(2.seconds) {
-                malformedCollection.join()
-                connectedCollection.join()
-            }
+            runCurrent()
+            assertTrue("The malformed event should have been observed", malformedCollection.isCompleted)
+            assertTrue("The valid event should have been consumed", connectedCollection.isCompleted)
 
-            val request = server.takeRequest(1, TimeUnit.SECONDS) ?: error("Expected SSE state request")
+            val request = server.takeRequest()
             assertEquals("/api/state/events", request.path)
             assertEquals(null, malformedStatuses.single().latestState)
             assertEquals("ask-after-malformed", connectedStates.single().latestState.requests.single().requestId)
@@ -119,44 +127,43 @@ class PostboxStateStreamTest {
         }
     }
 
-    @Test
-    fun concurrentStartCallsAreIdempotentAndDoNotBlockCallers() = runBlocking {
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
-                .setHeader(POSTBOX_PROTOCOL_VERSION_HEADER, GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION)
-                .setBodyDelay(2, TimeUnit.SECONDS)
-                .setBody("event: state\ndata: ${compactJson(representativeStateJson())}\n\n")
-        )
+    @Test(timeout = 30_000)
+    fun concurrentStartCallsAreIdempotentAndDoNotBlockCallers() = runTest {
+        server.enqueue(sseResponse(representativeStateJson()))
+        val dispatcher = CountingDispatcher(StandardTestDispatcher(testScheduler))
         val stream = OkHttpPostboxStateStream(
             baseUrl = server.url("/").toString(),
-            reconnectDelayMs = 60_000L
+            reconnectDelayMs = 60_000L,
+            dispatcher = dispatcher
         )
         val threadCount = 8
         val executor = Executors.newFixedThreadPool(threadCount)
+        val readyGate = CountDownLatch(threadCount)
         val startGate = CountDownLatch(1)
-        val doneGate = CountDownLatch(threadCount)
 
         try {
-            repeat(threadCount) {
-                executor.execute {
+            val callers = List(threadCount) {
+                executor.submit {
+                    readyGate.countDown()
                     startGate.await()
                     stream.start()
-                    doneGate.countDown()
                 }
             }
+            readyGate.await()
+            startGate.countDown()
+            callers.forEach { it.get() }
 
-            val elapsedMs = measureTimeMillis {
-                startGate.countDown()
-                assertTrue("start() calls should return promptly", doneGate.await(300, TimeUnit.MILLISECONDS))
-            }
-            assertTrue("start() should not wait for the first SSE status; elapsed=${elapsedMs}ms", elapsedMs < 300)
+            // No stream work can run until this test advances the dispatcher.
+            // Every caller must return before even the first HTTP request/status.
+            // The JUnit timeout is only a deadlock watchdog, not a latency assertion.
+            assertEquals(0, server.requestCount)
+            assertTrue(stream.states.replayCache.none { it is PostboxStateStreamStatus.Connected })
+            assertEquals("Concurrent start() calls should schedule exactly one SSE loop", 1, dispatcher.dispatchCount.get())
 
-            val request = server.takeRequest(1, TimeUnit.SECONDS) ?: error("Expected a single SSE state request")
-            assertEquals("/api/state/events", request.path)
-            delay(100)
-            assertEquals("concurrent start() calls should share one SSE loop", null, server.takeRequest(200, TimeUnit.MILLISECONDS))
+            runCurrent()
+            assertEquals("Concurrent start() calls should share one SSE loop", 1, server.requestCount)
+            assertEquals("/api/state/events", server.takeRequest().path)
+            assertEquals(1, stream.states.replayCache.filterIsInstance<PostboxStateStreamStatus.Connected>().size)
         } finally {
             executor.shutdownNow()
             stream.close()
@@ -164,7 +171,7 @@ class PostboxStateStreamTest {
     }
 
     @Test
-    fun stateStreamExposesReconnectOrErrorStateWhenSseConnectionFails() = runBlocking {
+    fun stateStreamExposesReconnectOrErrorStateWhenSseConnectionFails() = runTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(503)
@@ -172,17 +179,19 @@ class PostboxStateStreamTest {
                 .setHeader(POSTBOX_PROTOCOL_VERSION_HEADER, GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION)
                 .setBody("maintenance")
         )
-        val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString())
+        val stream = OkHttpPostboxStateStream(
+            baseUrl = server.url("/").toString(),
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
 
         try {
             stream.start()
-            val failedStatus = withTimeout(2.seconds) {
-                stream.states.first {
-                    it is PostboxStateStreamStatus.Reconnecting || it is PostboxStateStreamStatus.Disconnected
-                }
+            runCurrent()
+            val failedStatus = stream.states.replayCache.first {
+                it is PostboxStateStreamStatus.Reconnecting || it is PostboxStateStreamStatus.Disconnected
             }
 
-            val request = server.takeRequest(1, TimeUnit.SECONDS) ?: error("Expected SSE state request")
+            val request = server.takeRequest()
             assertEquals("/api/state/events", request.path)
             when (failedStatus) {
                 is PostboxStateStreamStatus.Reconnecting -> {
@@ -198,7 +207,7 @@ class PostboxStateStreamTest {
     }
 
     @Test
-    fun stateStreamReconnectsAfterUnversionedBadGatewayWithoutReportingProtocolMismatch() = runBlocking {
+    fun stateStreamReconnectsAfterUnversionedBadGatewayWithoutReportingProtocolMismatch() = runTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(502)
@@ -208,18 +217,20 @@ class PostboxStateStreamTest {
         server.enqueue(sseResponse(representativeStateJson(requestId = "ask-after-502")))
         val stream = OkHttpPostboxStateStream(
             baseUrl = server.url("/").toString(),
-            reconnectDelayMs = 10L
+            reconnectDelayMs = 10L,
+            dispatcher = StandardTestDispatcher(testScheduler)
         )
 
         try {
             stream.start()
-            val connected = withTimeout(2.seconds) {
-                stream.states.filterIsInstance<PostboxStateStreamStatus.Connected>().first()
-            }
+            runCurrent()
+            advanceTimeBy(10)
+            runCurrent()
+            val connected = stream.states.replayCache.filterIsInstance<PostboxStateStreamStatus.Connected>().single()
 
             assertEquals("ask-after-502", connected.latestState.requests.single().requestId)
-            assertEquals("/api/state/events", server.takeRequest(1, TimeUnit.SECONDS)?.path)
-            assertEquals("/api/state/events", server.takeRequest(1, TimeUnit.SECONDS)?.path)
+            assertEquals("/api/state/events", server.takeRequest().path)
+            assertEquals("/api/state/events", server.takeRequest().path)
             assertTrue(stream.states.replayCache.none { it is PostboxStateStreamStatus.IncompatibleProtocol })
         } finally {
             stream.close()
@@ -227,7 +238,7 @@ class PostboxStateStreamTest {
     }
 
     @Test
-    fun upgradeRequiredStateStreamStopsWithoutReconnecting() = runBlocking {
+    fun upgradeRequiredStateStreamStopsWithoutReconnecting() = runTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(426)
@@ -235,41 +246,49 @@ class PostboxStateStreamTest {
                 .setBody("""{"protocolVersion":"0.0.1","error":"incompatible_protocol"}""")
         )
         server.enqueue(sseResponse(representativeStateJson()))
-        val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString(), reconnectDelayMs = 10L)
+        val stream = OkHttpPostboxStateStream(
+            baseUrl = server.url("/").toString(),
+            reconnectDelayMs = 10L,
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
 
         try {
             stream.start()
-            val mismatch = withTimeout(2.seconds) {
-                stream.states.filterIsInstance<PostboxStateStreamStatus.IncompatibleProtocol>().first()
-            }
+            runCurrent()
+            val mismatch = stream.states.replayCache.filterIsInstance<PostboxStateStreamStatus.IncompatibleProtocol>().single()
             assertEquals("0.0.1", mismatch.mismatch.receivedVersion)
-            assertEquals("/api/state/events", server.takeRequest(1, TimeUnit.SECONDS)?.path)
-            delay(100)
-            assertEquals(null, server.takeRequest(100, TimeUnit.MILLISECONDS))
+            assertEquals("/api/state/events", server.takeRequest().path)
+            advanceTimeBy(10)
+            runCurrent()
+            assertEquals("Protocol mismatch must stop the SSE loop before its next retry", 1, server.requestCount)
         } finally {
             stream.close()
         }
     }
 
     @Test
-    fun incompatibleStateEventStopsWithoutReconnecting() = runBlocking {
+    fun incompatibleStateEventStopsWithoutReconnecting() = runTest {
         val incompatible = representativeStateJson().replace(
             GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION,
             "0.0.1"
         )
         server.enqueue(sseResponse(incompatible))
         server.enqueue(sseResponse(representativeStateJson()))
-        val stream = OkHttpPostboxStateStream(baseUrl = server.url("/").toString(), reconnectDelayMs = 10L)
+        val stream = OkHttpPostboxStateStream(
+            baseUrl = server.url("/").toString(),
+            reconnectDelayMs = 10L,
+            dispatcher = StandardTestDispatcher(testScheduler)
+        )
 
         try {
             stream.start()
-            val mismatch = withTimeout(2.seconds) {
-                stream.states.filterIsInstance<PostboxStateStreamStatus.IncompatibleProtocol>().first()
-            }
+            runCurrent()
+            val mismatch = stream.states.replayCache.filterIsInstance<PostboxStateStreamStatus.IncompatibleProtocol>().single()
             assertEquals("0.0.1", mismatch.mismatch.receivedVersion)
-            assertEquals("/api/state/events", server.takeRequest(1, TimeUnit.SECONDS)?.path)
-            delay(100)
-            assertEquals(null, server.takeRequest(100, TimeUnit.MILLISECONDS))
+            assertEquals("/api/state/events", server.takeRequest().path)
+            advanceTimeBy(10)
+            runCurrent()
+            assertEquals("Protocol mismatch must stop the SSE loop before its next retry", 1, server.requestCount)
         } finally {
             stream.close()
         }
@@ -285,5 +304,14 @@ class PostboxStateStreamTest {
             .setHeader(POSTBOX_PROTOCOL_VERSION_HEADER, GeneratedPostboxProtocolContract.SUPPORTED_PROTOCOL_VERSION)
             .setHeader("Cache-Control", "no-cache")
             .setBody(body)
+    }
+}
+
+private class CountingDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+    val dispatchCount = AtomicInteger()
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        dispatchCount.incrementAndGet()
+        delegate.dispatch(context, block)
     }
 }

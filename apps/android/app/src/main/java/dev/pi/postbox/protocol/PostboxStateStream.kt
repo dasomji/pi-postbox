@@ -3,6 +3,7 @@ package dev.pi.postbox.protocol
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,10 +35,11 @@ class OkHttpPostboxStateStream(
     baseUrl: String,
     private val client: OkHttpClient = defaultStateStreamHttpClient(),
     private val reconnectDelayMs: Long = 1_000L,
-    private val compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate()
+    private val compatibilityGate: ProtocolCompatibilityGate = ProtocolCompatibilityGate(),
+    dispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : PostboxStateStream {
     private val eventsUrl: HttpUrl = baseUrl.toPostboxBaseUrl().withPathSegments(listOf("api", "state", "events"))
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val mutableStates = MutableSharedFlow<PostboxStateStreamStatus>(
         replay = 16,
         extraBufferCapacity = 16
