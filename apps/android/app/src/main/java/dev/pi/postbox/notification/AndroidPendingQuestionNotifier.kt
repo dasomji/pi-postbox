@@ -42,6 +42,19 @@ class AndroidPendingQuestionNotifier(
 ) {
     private val notificationManager: NotificationManager = context.getSystemService(NotificationManager::class.java)
 
+    /** Preserve other servers' pending IDs, including an offline server's last known queue. */
+    fun reconcileServer(server: dev.pi.postbox.server.ConfiguredServer, pendingRequestIds: Set<String>) {
+        synchronized(SERVER_NOTIFICATION_LOCK) {
+            val previous = runCatching {
+                notificationManager.activeNotifications.firstOrNull { it.id == PENDING_SUMMARY_NOTIFICATION_ID }
+                    ?.notification?.extras?.getStringArray(EXTRA_PENDING_REQUEST_IDS)?.toSet().orEmpty()
+            }.getOrDefault(emptySet())
+            reconcilePendingRequests(mergeServerPendingIds(previous, server, pendingRequestIds))
+        }
+    }
+
+    fun removeServer(server: dev.pi.postbox.server.ConfiguredServer) = reconcileServer(server, emptySet())
+
     fun postAll(notifications: List<PendingQuestionNotification>) {
         notifications.forEach { notification -> post(notification) }
     }
@@ -54,6 +67,7 @@ class AndroidPendingQuestionNotifier(
 
         try {
             notificationManager.notify(
+                notification.requestId,
                 notification.notificationId(),
                 Notification.Builder(context, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_postbox_notification)
@@ -72,6 +86,7 @@ class AndroidPendingQuestionNotifier(
     }
 
     fun cancel(requestId: String) {
+        notificationManager.cancel(requestId, requestId.hashCode())
         notificationManager.cancel(requestId.hashCode())
     }
 
@@ -117,13 +132,14 @@ class AndroidPendingQuestionNotifier(
         try {
             notificationManager.activeNotifications
                 .filter { notification ->
-                    shouldCancelDuringPendingReconciliation(
+                    (notification.tag != null && isPendingQuestionNotification(notification.notification.channelId, notification.id) && notification.tag !in pendingRequestIds) ||
+                    (notification.tag == null && shouldCancelDuringPendingReconciliation(
                         channelId = notification.notification.channelId,
                         notificationId = notification.id,
                         pendingNotificationIds = pendingNotificationIds
-                    )
+                    ))
                 }
-                .forEach { notification -> notificationManager.cancel(notification.id) }
+                .forEach { notification -> notificationManager.cancel(notification.tag, notification.id) }
         } catch (_: SecurityException) {
             // Notification access can change while the app is running; reconciliation is best-effort.
         }
@@ -277,6 +293,7 @@ class AndroidPendingQuestionNotifier(
     private fun PendingQuestionNotification.notificationId(): Int = requestId.hashCode()
 
     companion object {
+        private val SERVER_NOTIFICATION_LOCK = Any()
         const val CHANNEL_ID: String = "pending-postbox-questions"
         const val CHANNEL_NAME: String = "Postbox questions"
         const val CHANNEL_DESCRIPTION: String = "Notifications for newly observed pending Postbox questions."
@@ -333,3 +350,10 @@ fun Intent.postboxNotificationRequestId(): String? {
     return getStringExtra(AndroidPendingQuestionNotifier.EXTRA_REQUEST_ID)
         ?: data?.toString()?.let(NotificationTapTarget::requestIdFromDeepLinkUri)
 }
+
+internal fun mergeServerPendingIds(
+    previous: Set<String>, server: dev.pi.postbox.server.ConfiguredServer, pendingIds: Set<String>
+): Set<String> = previous.filterTo(linkedSetOf()) {
+    val key = dev.pi.postbox.server.ServerQuestionKey.decode(it)
+    key != null && key.serverId != server.id
+} + pendingIds.map(server::key)

@@ -1,6 +1,6 @@
 # Pi Postbox Android developer install
 
-This is a developer-installable native Android client for a Postbox server reachable from your Tailnet. It is intentionally outside the npm package/workspace release path.
+This is a developer-installable native Android client for several Postbox servers reachable from your Tailnet. It is intentionally outside the npm package/workspace release path.
 
 ## Build and test
 
@@ -53,6 +53,28 @@ The app verifies the server with `GET /healthz` before saving the URL. Keep the 
 
 Android 0.5.4 (build 16) supports Postbox protocol 0.1.12 exactly. The app displays this identity before and after connection, rechecks saved endpoints, and blocks state, Answer, cancel, refresh, Question Chat, and push registration when the active endpoint reports missing or different protocol evidence. Regenerate the shared contract with `npm run generate:android-protocol-contract`; CI uses `npm run check:android-protocol-contract` plus Android unit/lint/assembly gates to reject drift.
 
+## Multiple servers and offline decisions
+
+First-run onboarding verifies and adds the first server. Open **Settings → Servers**
+to verify and add more, edit optional display labels, re-verify a saved endpoint,
+remove a server, or open that server's shared Question Chat settings. The unified
+inbox shows pending Questions from every server; labels (or host names) identify
+the source when several are configured. Each server has its own health check,
+state stream, reconnect loop and compatibility status. Compatible servers may use
+different application versions and build IDs.
+
+Upgrades migrate the existing verified URL into the server list once. The normalized
+URL is the stable server identity, so existing encrypted answer drafts remain
+readable without rewriting their keys. Removing the last server returns to onboarding;
+it does not resurrect the legacy URL. Changing an endpoint means removing it and
+adding its newly verified URL.
+
+While a Question's server is offline, Submit, Cancel and queue dismiss are disabled.
+The Question stays pending, its draft stays editable, and a fresh connected state
+re-enables decisions. Another server can continue receiving answers during the outage.
+Question Chat and image requests always use the selected Question's source server.
+Chat transcripts and composers remain in memory only. Native History is still pending.
+
 ## Emulator localhost fallback
 
 Android emulators cannot reach the host machine at `localhost`. If the Postbox server is running on the development machine and you are testing in an emulator, use `10.0.2.2` as the host, for example:
@@ -65,14 +87,20 @@ Prefer the Tailnet HTTPS URL for real-device evidence; use the emulator fallback
 
 ## Notifications and FCM push
 
-The native app does not reuse browser Web Push subscriptions. Two notification paths share the same notifier and per-request notification ids, so the same question does not produce duplicate per-question notifications:
+The native app does not reuse browser Web Push subscriptions. Two notification paths share the same notifier and server-qualified Question identities, so the same question does not produce duplicate per-question notifications:
 
 1. **In-app observation**: while the connected question screen is active, fetched/SSE state snapshots are observed and newly seen pending request ids post one Android local notification.
-2. **FCM push (app closed or backgrounded)**: when Firebase is configured, the app registers its FCM token with the verified Postbox server, and the server pushes new pending questions as data-only FCM messages that `PostboxFirebaseMessagingService` renders through the same notifier. Its best-effort state prefetch also reconciles the full pending queue.
+2. **FCM push (app closed or backgrounded)**: when Firebase is configured, the app registers its FCM token with every configured, compatible Postbox server, and each server pushes new pending questions as data-only FCM messages that `PostboxFirebaseMessagingService` renders through the same notifier. The current push payload contains no server identity, so the app verifies health and
+   fetches each server's authoritative state before posting or resolving notifications.
+   A failed or incompatible server is isolated; its last known notifications remain
+   until a fresh snapshot can reconcile them. This can delay a notification while
+   its source is unreachable; the app never guesses a source from a request ID.
 
 In addition to per-question notifications, every authoritative pending snapshot maintains one quiet, ongoing summary notification for the complete Android queue. The summary carries the pending count with Android's standard `setNumber` metadata and drives the launcher app-icon badge when the launcher supports notification badges. Launchers and OEMs control the presentation: some display the number and others display only a dot. Resolving the final pending question removes the summary and badge source.
 
-All notification content is privacy-preserving and omits Question prompts. Tapping a per-question notification reopens the app and selects that Question if it is still present in the latest observed state; tapping the summary opens the app.
+All notification content is privacy-preserving and omits Question prompts. Notification IDs, deep links and the prefetch cache include server identity, so identical request IDs on two servers remain distinct. Removing a server stops its stream, clears its notifications/cache and best-effort unregisters its FCM token using the existing DELETE endpoint.
+
+Tapping a per-question notification reopens the app and selects that Question if it is still present in the latest observed state; tapping the summary opens the app.
 
 On Android 13+, the app requests `POST_NOTIFICATIONS` and gates posting on the runtime permission. If permission is denied—or launcher/channel badges are disabled—the notification-backed launcher badge is unavailable, but the question workflow remains usable: loading, viewing, answering, and cancelling Questions are not blocked.
 
@@ -84,7 +112,7 @@ FCM needs per-developer Firebase artifacts that are not committed:
 2. Download `google-services.json` into `apps/android/app/` (gitignored). The Gradle build applies the `google-services` plugin only when this file exists, so builds without it still work — they just never initialize Firebase and fall back to in-app notifications only.
 3. In Firebase project settings → Service accounts, generate a service-account key JSON and start the Postbox server with `--fcm-service-account /path/to/key.json` (or `PI_POSTBOX_FCM_SERVICE_ACCOUNT`). See [configuration](../../docs/configuration.md#android-push-notifications-fcm).
 
-Token registration happens automatically whenever the connected question workflow starts against a verified server URL, and again on FCM token rotation.
+Token registration happens independently for each configured server whenever the connected question workflow starts, and again on FCM token rotation.
 
 ## Evidence limitations
 
@@ -97,7 +125,7 @@ TalkBack, notification or memory checks; see the [Android guide](../../docs/agen
 
 ## Shared chat settings
 
-Open **Settings** from navigation to choose the model ID and effort for new Question Chats. These defaults live on the selected Postbox server and are shared with the web UI. Settings refresh while foregrounded; unsaved edits are retained, and stale saves require reloading the server values. Fresh chats receive only the selected question and options, without the originating transcript.
+Open **Settings → Servers → Chat settings** for the relevant server to choose the model ID and effort for new Question Chats. These defaults live on the selected Postbox server and are shared with the web UI. Settings refresh while foregrounded; unsaved edits are retained, and stale saves require reloading the server values. Fresh chats receive only the selected question and options, without the originating transcript.
 
 ## Contributor routing
 

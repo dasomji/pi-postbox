@@ -56,6 +56,19 @@ class PrefetchedStateSnapshotCacheTest {
     }
 
     @Test
+    fun `two server cache entries survive peer updates and removal`() {
+        val first = questionWorkflowState(listOf(singlePendingQuestion("same-id", prompt = "Mac")))
+        val second = questionWorkflowState(listOf(singlePendingQuestion("same-id", prompt = "Host")))
+        PrefetchedStateSnapshotCache.store("https://mac.example/", first, nowMillis = 1_000)
+        PrefetchedStateSnapshotCache.store("https://host.example/", second, nowMillis = 1_000)
+        assertSame(first, PrefetchedStateSnapshotCache.freshSnapshotFor("https://mac.example/", nowMillis = 2_000))
+        assertSame(second, PrefetchedStateSnapshotCache.freshSnapshotFor("https://host.example/", nowMillis = 2_000))
+        PrefetchedStateSnapshotCache.remove("https://mac.example/")
+        assertNull(PrefetchedStateSnapshotCache.freshSnapshotFor("https://mac.example/", nowMillis = 2_000))
+        assertSame(second, PrefetchedStateSnapshotCache.freshSnapshotFor("https://host.example/", nowMillis = 2_000))
+    }
+
+    @Test
     fun `resolved push removes the question from cached pending state idempotently`() {
         val baseUrl = "http://coolify:32187"
         PrefetchedStateSnapshotCache.store(

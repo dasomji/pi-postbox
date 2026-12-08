@@ -94,19 +94,21 @@ class QuestionWorkflowViewModel(
     private val draftSaveJobs = mutableMapOf<QuestionDraftKey, Job>()
     private val draftReconcileJobs = mutableMapOf<String, Job>()
 
+    private val questionChatObservationJob: Job
+
     init {
-        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        questionChatObservationJob = coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
             questionChatOwner.state.collect {
                 updateQuestionChatState()
             }
         }
     }
 
-    fun start() {
+    fun start(questionChatForeground: Boolean = true) {
         if (started || state.protocolMismatch != null) return
         started = true
         observationActive = true
-        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(true))
+        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(questionChatForeground))
         state = state.copy(isSyncing = true)
 
         // A push handler may have fetched fresh state moments ago; render it immediately so an
@@ -159,6 +161,10 @@ class QuestionWorkflowViewModel(
             navigationSelection = QuestionNavigationSelection.Queue,
             terminalMessage = null
         )
+    }
+
+    fun setQuestionChatForeground(foreground: Boolean) {
+        questionChatOwner.dispatch(QuestionChatIntent.SetForeground(foreground))
     }
 
     fun startQuestionChat() {
@@ -543,6 +549,7 @@ class QuestionWorkflowViewModel(
     }
 
     fun dispose() {
+        questionChatObservationJob.cancel()
         close()
         questionChatOwner.close()
     }
@@ -979,7 +986,8 @@ data class QuestionWorkflowState(
     val notificationStatusMessage: String? = null,
     val dismissingRequestId: String? = null,
     val dismissError: String? = null,
-    val protocolMismatch: ProtocolMismatch? = null
+    val protocolMismatch: ProtocolMismatch? = null,
+    val serverStatuses: List<dev.pi.postbox.server.ServerConnectionStatus> = emptyList()
 )
 
 data class QuestionChatWorkflowUiState(
@@ -1049,7 +1057,9 @@ data class QuestionListItemUiState(
     val mode: QuestionMode,
     val createdAt: String,
     val expiresAt: String?,
-    val repositoryId: String? = null
+    val repositoryId: String? = null,
+    val serverLabel: String? = null,
+    val decisionAvailable: Boolean = true
 )
 
 data class QuestionDetailUiState(
@@ -1064,6 +1074,7 @@ data class QuestionDetailUiState(
     val forkReference: dev.pi.postbox.protocol.ForkReference?,
     val selectedValues: List<String> = emptyList(),
     val note: String = "",
+    val serverLabel: String? = null,
     val connectionAvailable: Boolean = true,
     val canSubmit: Boolean = false,
     val isSubmitting: Boolean = false,

@@ -153,3 +153,9 @@ private fun AskRequestSnapshot.toNotificationEvent(
 private fun String.urlEncodePathSegment(): String = URLEncoder
     .encode(this, StandardCharsets.UTF_8.toString())
     .replace("+", "%20")
+
+/** A notification/deep link always carries the complete server + Question identity. */
+fun PendingQuestionNotification.forServer(server: dev.pi.postbox.server.ConfiguredServer): PendingQuestionNotification {
+    val key = server.key(requestId)
+    return copy(requestId = key, tapTarget = NotificationTapTarget.OpenQuestion(key))
+}

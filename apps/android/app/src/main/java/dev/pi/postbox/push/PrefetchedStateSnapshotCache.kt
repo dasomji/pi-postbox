@@ -20,11 +20,11 @@ object PrefetchedStateSnapshotCache {
 
     private data class Entry(val baseUrl: String, val snapshot: StateSnapshot, val fetchedAtMillis: Long)
 
-    private var entry: Entry? = null
+    private val entries = mutableMapOf<String, Entry>()
 
     @Synchronized
     fun store(baseUrl: String, snapshot: StateSnapshot, nowMillis: Long = System.currentTimeMillis()) {
-        entry = Entry(baseUrl = baseUrl, snapshot = snapshot, fetchedAtMillis = nowMillis)
+        entries[baseUrl] = Entry(baseUrl = baseUrl, snapshot = snapshot, fetchedAtMillis = nowMillis)
     }
 
     @Synchronized
@@ -33,7 +33,7 @@ object PrefetchedStateSnapshotCache {
         maxAgeMillis: Long = DEFAULT_MAX_AGE_MILLIS,
         nowMillis: Long = System.currentTimeMillis()
     ): StateSnapshot? {
-        val current = entry ?: return null
+        val current = entries[baseUrl] ?: return null
         if (current.baseUrl != baseUrl) return null
         if (nowMillis - current.fetchedAtMillis > maxAgeMillis) return null
         return current.snapshot
@@ -46,20 +46,23 @@ object PrefetchedStateSnapshotCache {
         maxAgeMillis: Long = DEFAULT_MAX_AGE_MILLIS,
         nowMillis: Long = System.currentTimeMillis()
     ): Set<String>? {
-        val current = entry ?: return null
+        val current = entries[baseUrl] ?: return null
         if (current.baseUrl != baseUrl || nowMillis - current.fetchedAtMillis > maxAgeMillis) return null
         val updatedSnapshot = current.snapshot.copy(
             requests = current.snapshot.requests.filterNot { it.requestId == requestId }
         )
-        entry = current.copy(snapshot = updatedSnapshot)
+        entries[baseUrl] = current.copy(snapshot = updatedSnapshot)
         return updatedSnapshot.requests
             .filter { it.status == AskStatus.PENDING }
             .mapTo(linkedSetOf()) { it.requestId }
     }
 
     @Synchronized
+    fun remove(baseUrl: String) { entries.remove(baseUrl) }
+
+    @Synchronized
     fun clear() {
-        entry = null
+        entries.clear()
     }
 }
 

@@ -32,6 +32,20 @@ object PostboxFcmTokenRegistration {
             .addOnFailureListener { error -> Log.w(TAG, "Unable to obtain FCM token.", error) }
     }
 
+    fun unregisterIfAvailable(context: Context, baseUrl: String) {
+        if (FirebaseApp.getApps(context.applicationContext).isEmpty()) return
+        FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
+            scope.launch { runCatching {
+                dev.pi.postbox.protocol.OkHttpPostboxProtocolClient(baseUrl).fetchHealth()
+                OkHttpFcmTokenRegistrar().unregister(baseUrl, token)
+            } }
+        }
+    }
+
+    fun uploadAll(servers: List<dev.pi.postbox.server.ConfiguredServer>, token: String) {
+        scope.launch { registerTokenWithServers(servers, token) }
+    }
+
     fun upload(
         baseUrl: String,
         token: String,
@@ -39,7 +53,10 @@ object PostboxFcmTokenRegistration {
         onProtocolMismatch: (ProtocolMismatch) -> Unit = {}
     ) {
         scope.launch {
-            runCatching { registrar.register(baseUrl, token) }
+            runCatching {
+                dev.pi.postbox.protocol.OkHttpPostboxProtocolClient(baseUrl).fetchHealth()
+                registrar.register(baseUrl, token)
+            }
                 .onFailure { error ->
                     if (error is PostboxProtocolMismatchException) {
                         onProtocolMismatch(error.mismatch)
