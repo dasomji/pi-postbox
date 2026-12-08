@@ -15,7 +15,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPostboxApp, type ServerInstanceAwareApp } from "./app.js";
-import { getServerRuntimeIdentity } from "./runtimeIdentity.js";
+import { getServerRuntimeBuild } from "./runtimeIdentity.js";
+import type { UiAssetManifest } from "./staticAssets.js";
 import { serviceMain } from "./service.js";
 import { createServer } from "node:net";
 import { capServiceStderrLog } from "./serviceLog.js";
@@ -43,6 +44,7 @@ export interface CliOptions {
   host: string;
   port: number;
   uiDistDir?: string;
+  uiAssets?: UiAssetManifest;
   databasePath: string;
   profile: ServerProfileIdentity;
   profileStateDir: string;
@@ -97,7 +99,8 @@ export function parseCliOptions(argv: string[], env: NodeJS.ProcessEnv): CliOpti
   const tailscaleEnv = (env.PI_POSTBOX_TAILSCALE ?? "").toLowerCase();
   const tailscaleDisabled = argv.includes("--no-tailscale") || ["off", "0", "false", "no"].includes(tailscaleEnv);
   const tailscaleEnabled = !tailscaleDisabled;
-  const runtimeIdentity = getServerRuntimeIdentity();
+  const uiDistDir = getFlagValue("--ui-dist-dir") ?? env.PI_POSTBOX_UI_DIST_DIR;
+  const { identity: runtimeIdentity, uiAssets } = getServerRuntimeBuild(uiDistDir);
 
   const host = getFlagValue("--host") ?? env.PI_POSTBOX_HOST ?? "127.0.0.1";
   const portText = getFlagValue("--port") ?? env.PI_POSTBOX_PORT ?? String(profile.kind === "production" ? DEFAULT_POSTBOX_PORT : 0);
@@ -125,7 +128,8 @@ export function parseCliOptions(argv: string[], env: NodeJS.ProcessEnv): CliOpti
     tailscaleEnabled,
     host,
     port,
-    uiDistDir: getFlagValue("--ui-dist-dir") ?? env.PI_POSTBOX_UI_DIST_DIR,
+    uiDistDir,
+    uiAssets,
     databasePath: getFlagValue("--database") ?? env.PI_POSTBOX_DATABASE ?? defaultCliDatabasePath(profileStateDir),
     profile,
     profileStateDir,
@@ -442,6 +446,7 @@ export async function createCliPostboxApp(
   return createPostboxApp({
     logger: true,
     uiDistDir: options.uiDistDir,
+    uiAssets: options.uiAssets,
     databasePath: options.databasePath,
     profile: options.profile,
     version: options.version,

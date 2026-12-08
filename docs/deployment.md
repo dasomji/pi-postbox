@@ -225,7 +225,9 @@ Run the last command from the **installed package root**, not an unrelated
 checkout. Match health `version` and content-specific `buildId` to this installed
 runtime, and match `profile`, `instance.instanceId`, URL, protocol and build to
 `~/.pi-postbox/active-local/server.json`. CLI status includes the validated runtime
-identity. For Linux, obtain the PID/start time with
+identity. If the server uses an explicit UI override, pass that same path to
+`getServerRuntimeIdentity(path)` when computing the expected identity.
+For Linux, obtain the PID/start time with
 `systemctl --user show pi-postbox.service -p MainPID -p ExecMainStartTimestamp`;
 for macOS obtain `pid` with `launchctl print gui/<uid>/com.pi-postbox.server`.
 Inspect `ps -o pid,lstart,args -p <pid>` and confirm the start is newer than the
@@ -389,6 +391,18 @@ pi-postbox-server
 The global npm install is only for shell `PATH` access; it is not required for Pi-installed bundled autostart.
 
 ## Health and monitoring
+
+The built server pins its static UI to the executable at startup: it copies the
+selected assets into a private temporary directory, verifies the copy against the
+file hashes included in `buildId`, and serves only that snapshot. Replacing an
+installation or rebuilding a checkout cannot give an older API the newer UI.
+Startup fails if a copied file differs from its captured hash. A disk snapshot
+keeps memory bounded and preserves streaming, ETags and asset cache headers;
+`index.html` uses `no-cache`. Shutdown removes the copy; an uncatchable kill may
+leave an orphan temporary directory. Database images are not static UI assets.
+Explicit `--ui-dist-dir` / `PI_POSTBOX_UI_DIST_DIR` overrides are also snapshotted
+and included in the build hash (nested symlinks are refused). Restart after a build
+to use the updated UI. The separate Vite/HMR development flow is unchanged.
 
 Use the printed local URL for wrappers or manual checks:
 

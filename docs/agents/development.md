@@ -43,7 +43,19 @@ never reset shared Serve mappings. [Deployment](../deployment.md) explains expos
 ## Build and process identity
 
 The built CLI serves `packages/server/dist/public`, a build-time copy of
-`apps/web/dist`. A server restart alone does not incorporate web source edits;
+`apps/web/dist`. At startup it copies the selected static UI to a private temporary
+directory and verifies every copied file against the hashes captured for its
+`buildId`. It serves only that snapshot until shutdown; rebuilding/replacing the
+checkout output cannot change an older process's UI. A changed startup copy fails
+before listening. Copying to disk keeps memory bounded and retains file streaming,
+ETags and asset cache headers; `index.html` revalidates with `no-cache`. The snapshot
+is removed on shutdown (an uncatchable kill can leave an orphan temporary directory).
+Explicit `--ui-dist-dir` / `PI_POSTBOX_UI_DIST_DIR` selections use the same snapshot
+and contribute their content to the build identity; nested symlinks are refused.
+Database images remain separate and are never copied. Vite still serves source HMR
+on its separate port.
+
+A server restart alone does not incorporate web source edits;
 run `npm run build`, restart the checkout process and refresh the browser.
 Vite provides source HMR, but backend/extension/protocol changes still need their
 build/restart steps. `npm run typecheck` is `tsc -b` and writes build output.
