@@ -1,11 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveServerProfile, type ResolvedServerProfile } from "./serverProfile.js";
+import { openAutostartLog } from "./autostartLog.js";
+import { hasManagedProductionService } from "./managedService.js";
 
 export interface PostboxAutostartResult {
-  status: "started" | "already-started" | "disabled" | "failed";
+  status: "started" | "already-started" | "supervised" | "disabled" | "failed";
   diagnostic: string;
 }
 
@@ -22,6 +24,7 @@ export interface PostboxAutostartOptions {
 interface AutostartedProcess {
   child: ChildProcess;
   diagnostic: string;
+  available: boolean;
 }
 
 const DEFAULT_AUTOSTART_TIMEOUT_MS = 10_000;
@@ -46,10 +49,19 @@ export function getPostboxAutostartFailureDiagnostic(env: NodeJS.ProcessEnv = pr
   return lastAutostartFailureByConfigBase.get(autostartKey(env));
 }
 
+// A healthy same-profile target may belong to a service that won the bind race.
+// Successful discovery takes precedence over a competing child's exit status.
+export function acknowledgePostboxServerAvailable(profile: ResolvedServerProfile): void {
+  lastAutostartFailureByConfigBase.delete(profile.stateDir);
+  const existing = autostartedByConfigBase.get(profile.stateDir);
+  if (existing) existing.available = true;
+}
+
 export function getPostboxAutostartStatus(env: NodeJS.ProcessEnv = process.env): PostboxAutostartStatusSnapshot {
+  const profile = resolveServerProfile({ env });
   const existing = autostartedByConfigBase.get(autostartKey(env));
   return {
-    enabled: !isPostboxAutostartDisabled(env),
+    enabled: !isPostboxAutostartDisabled(env) && !(profile.kind === "production" && hasManagedProductionService(env)),
     startedByThisSession: !!existing && isSpawnedChildStillRunning(existing.child)
   };
 }
@@ -66,6 +78,12 @@ export function ensurePostboxServerAutostarted(
   }
 
   const profile = options.profile ?? resolveServerProfile({ env });
+  if (profile.kind === "production" && hasManagedProductionService(env)) {
+    return {
+      status: "supervised",
+      diagnostic: "A managed production service is installed. Waiting for its healthy server; restart/inspect the service if unavailable. Detached autostart is suppressed."
+    };
+  }
   const key = profile.stateDir;
   const existing = autostartedByConfigBase.get(key);
   if (existing && isSpawnedChildStillRunning(existing.child)) {
@@ -77,7 +95,7 @@ export function ensurePostboxServerAutostarted(
   let logDescriptor: number | undefined;
   try {
     mkdirSync(profile.stateDir, { recursive: true, mode: 0o700 });
-    logDescriptor = openSync(profile.logPath, "a", 0o600);
+    logDescriptor = openAutostartLog(profile.logPath);
     const child = spawn(command.executable, command.args, {
       detached: true,
       stdio: ["ignore", logDescriptor, logDescriptor],
@@ -89,7 +107,7 @@ export function ensurePostboxServerAutostarted(
     closeSync(logDescriptor);
     logDescriptor = undefined;
     child.once("error", (error) => {
-      clearAutostartedChild(key, child);
+      if (clearAutostartedChild(key, child)) return;
       rememberAutostartFailure(
         key,
         `Pi Postbox autostart failed while spawning ${command.executable}: ${messageFrom(error)}`,
@@ -97,7 +115,7 @@ export function ensurePostboxServerAutostarted(
       );
     });
     child.once("exit", (code, signal) => {
-      clearAutostartedChild(key, child);
+      if (clearAutostartedChild(key, child)) return;
       rememberAutostartFailure(
         key,
         `Pi Postbox autostart process ${command.executable} exited before becoming available (code ${code ?? "null"}, signal ${signal ?? "null"}).`,
@@ -106,7 +124,7 @@ export function ensurePostboxServerAutostarted(
     });
     child.unref?.();
     lastAutostartFailureByConfigBase.delete(key);
-    autostartedByConfigBase.set(key, { child, diagnostic: command.diagnostic });
+    autostartedByConfigBase.set(key, { child, diagnostic: command.diagnostic, available: false });
     return { status: "started", diagnostic: command.diagnostic };
   } catch (error) {
     if (logDescriptor !== undefined) closeSync(logDescriptor);
@@ -152,10 +170,13 @@ function isSpawnedChildStillRunning(child: ChildProcess): boolean {
   return !child.killed && child.exitCode === null && child.signalCode === null;
 }
 
-function clearAutostartedChild(key: string, child: ChildProcess): void {
-  if (autostartedByConfigBase.get(key)?.child === child) {
+function clearAutostartedChild(key: string, child: ChildProcess): boolean {
+  const existing = autostartedByConfigBase.get(key);
+  if (existing?.child === child) {
     autostartedByConfigBase.delete(key);
+    return existing.available;
   }
+  return false;
 }
 
 function rememberAutostartFailure(key: string, diagnostic: string, options?: PostboxAutostartOptions): void {

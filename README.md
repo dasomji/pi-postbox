@@ -11,7 +11,7 @@ contracts. Contributors start with [development](https://github.com/dasomji/pi-p
 
 ## Current status
 
-The npm package is version 0.5.28; protocol compatibility is 0.1.12. The separately
+The npm package is version 0.5.29; protocol compatibility is 0.1.12. The separately
 built Android app is 0.5.4 (build 16). Question Chat uses fresh question-only sessions
 and shared model/effort defaults; Questions support ordered sanitized image galleries,
 immutable history and accessible Web/Android viewers. Existing Pi sessions need a
@@ -106,6 +106,27 @@ if npm reports the script was blocked or the server cannot load the SQLite
 bindings. This explicitly runs one addon's install command; it does not change
 repository or global install-script policy. npm 10/11 normally run this script
 during installation.
+
+### Durable production service
+
+For durable production startup, use the same Pi-installed package to generate a
+systemd user service (Linux) or launchd LaunchAgent (macOS), then run its printed
+activation commands. A second global npm copy is optional:
+
+```bash
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service install --dry-run
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service install
+node ~/.pi/agent/npm/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js service status
+```
+
+With this single-copy setup, upgrade with `pi update` and restart the service after
+making the stopped backup described in the deployment guide.
+
+The helper pins Node >=22.19 and the installed CLI by absolute path, preserves the
+production port/data paths, and never starts/stops a service or opens the database.
+Linux requires user lingering for startup before login; the macOS agent starts
+at GUI login. See the [production lifecycle guide](https://github.com/dasomji/pi-postbox/blob/main/docs/deployment.md#production-lifecycle-systemd-or-launchd)
+for handoff from detached autostart, backups, logs, upgrades and rollback.
 
 ## Agent tool contracts
 

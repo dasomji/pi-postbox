@@ -274,7 +274,9 @@ export async function createPostboxApp(options: CreatePostboxAppOptions = {}): P
     registerImageRoutes(app, imageStore, sessionStore)
   );
 
-  app.get("/healthz", async () => {
+  // Fastify's automatic request/completion records are info-level. Suppress that
+  // polling noise on this read-only route while retaining warnings and errors.
+  app.get("/healthz", { logLevel: "warn" }, async () => {
     const response = createHealthResponse({
       startedAtMs,
       nowMs: now(),

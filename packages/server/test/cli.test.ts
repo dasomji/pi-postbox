@@ -1,9 +1,11 @@
 // postbox:reads-repository
 import { readFileSync } from "node:fs";
 import { PROTOCOL_VERSION, ServerProfileMetadataRecordSchema } from "@pi-postbox/protocol";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPostboxApp } from "../src/app.js";
 import {
@@ -110,6 +112,30 @@ describe("pi-postbox-server profile CLI", () => {
     expect((await blocker.inject({ method: "GET", url: "/healthz" })).statusCode).toBe(200);
   });
 
+  it("fails on an occupied production port before opening or migrating the target database", async () => {
+    const blocker = await createPostboxApp({ databasePath: ":memory:" });
+    apps.push(blocker);
+    const address = await blocker.listen({ host: "127.0.0.1", port: 0 });
+    const state = await mkdtemp(join(tmpdir(), "postbox-preflight-"));
+    tempDirs.push(state);
+    const database = join(state, "postbox.sqlite");
+    const sentinel = "Do not open or migrate this production database";
+    await writeFile(database, sentinel);
+    const result = await promisify(execFile)(process.execPath, [resolve("packages/server/dist/cli.js"),
+      "serve", "--profile", "production", "--profile-state-dir", state, "--database", database,
+      "--host", "127.0.0.1", "--port", new URL(address).port, "--no-tailscale"
+    ], { env: { ...process.env, HOME: state }, timeout: 5000 }).then(
+      () => ({ code: 0, stderr: "" }),
+      (error: { code: number; stderr: string }) => error
+    );
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("EADDRINUSE");
+    expect(result.stderr).not.toContain("SQLITE_NOTADB");
+    expect(await readFile(database, "utf8")).toBe(sentinel);
+    expect(await readdir(state)).toEqual(["postbox.sqlite"]);
+    expect((await blocker.inject("/healthz")).statusCode).toBe(200);
+  });
+
   it("publishes profile metadata matching authoritative health identity", async () => {
     const fixture = await developmentFixture();
     const app = await createPostboxApp({ databasePath: ":memory:", profile: fixture.profile, buildId: "test-build" });
@@ -171,7 +197,8 @@ describe("pi-postbox-server profile CLI", () => {
       localUrl: `${address}/`,
       tailnetUrl: "https://coolify.tailnet.ts.net:41657",
       availability: "running",
-      health: "ok"
+      health: "ok",
+      runtime: { buildId: "test-build", instanceId: expect.any(String), version: expect.any(String), protocolVersion: PROTOCOL_VERSION }
     });
     expect(report.diagnostics).not.toContain(expect.stringContaining("production"));
     expect(inspectTailscale).toHaveBeenCalledWith({ localUrl: `${address}/`, profile: development.profile });

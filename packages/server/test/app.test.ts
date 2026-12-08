@@ -7,6 +7,7 @@ import {
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { createPostboxApp } from "../src/app.js";
 
@@ -17,6 +18,30 @@ afterEach(async () => {
 });
 
 describe("Pi Postbox server bootstrap", () => {
+  it("suppresses successful health polling logs while keeping ordinary requests and health errors", async () => {
+    const records: Array<{ level: number; msg: string; req?: { url: string } }> = [];
+    const stream = new Writable({
+      write(chunk, _encoding, done) {
+        records.push(...String(chunk).trim().split("\n").map((line) => JSON.parse(line)));
+        done();
+      }
+    });
+    const app = await createPostboxApp({ databasePath: ":memory:", logger: { level: "info", stream } });
+    apps.push(app);
+    let failHealth = false;
+    app.addHook("preHandler", async (request) => {
+      if (failHealth && request.url.startsWith("/healthz")) throw new Error("health fixture failure");
+    });
+    expect((await app.inject("/healthz")).statusCode).toBe(200);
+    expect((await app.inject("/healthz?monitor=1")).statusCode).toBe(200);
+    expect(records).toEqual([]);
+    expect((await app.inject("/api/state")).statusCode).toBe(200);
+    expect(records).toContainEqual(expect.objectContaining({ level: 30, msg: "incoming request", req: expect.objectContaining({ url: "/api/state" }) }));
+    failHealth = true;
+    expect((await app.inject("/healthz")).statusCode).toBe(500);
+    expect(records).toContainEqual(expect.objectContaining({ level: 50, msg: "health fixture failure" }));
+  });
+
   it("returns a health response that matches the shared protocol schema", async () => {
     const app = await createPostboxApp({ startedAtMs: 10_000, now: () => 12_345, databasePath: ":memory:" });
     apps.push(app);

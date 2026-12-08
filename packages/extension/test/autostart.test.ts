@@ -8,13 +8,14 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveServerProfile } from "../src/serverProfile.js";
 
 type TestLocalRole = "dev" | "production";
 type TestLocalTarget = { role: TestLocalRole; instanceId: string; url: string };
 
 const childProcessMock = vi.hoisted(() => ({
+  onSpawn: undefined as (() => void) | undefined,
   children: [] as Array<{
     kill: ReturnType<typeof vi.fn>;
     unref: ReturnType<typeof vi.fn>;
@@ -25,7 +26,8 @@ const childProcessMock = vi.hoisted(() => ({
 }));
 
 const fsMock = vi.hoisted(() => ({
-  packageLocalCliExists: true
+  packageLocalCliExists: true,
+  beforeConfigRead: undefined as (() => Promise<void>) | undefined
 }));
 
 vi.mock("node:child_process", async () => {
@@ -51,6 +53,7 @@ vi.mock("node:child_process", async () => {
       child.exitCode = null;
       child.signalCode = null;
       childProcessMock.children.push(child);
+      childProcessMock.onSpawn?.();
       return child;
     })
   };
@@ -60,7 +63,32 @@ vi.mock("node:fs", async () => {
   const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
   return {
     ...actual,
-    existsSync: vi.fn(() => fsMock.packageLocalCliExists)
+    existsSync: vi.fn((path) => /packages[/\\]server[/\\]dist[/\\]cli\.js$/.test(String(path))
+      ? fsMock.packageLocalCliExists
+      : actual.existsSync(path))
+  };
+});
+
+vi.mock("node:fs/promises", async () => {
+  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+  return {
+    ...actual,
+    readFile: vi.fn(async (...args: Parameters<typeof actual.readFile>) => {
+      if (String(args[0]).endsWith("config.json")) await fsMock.beforeConfigRead?.();
+      return actual.readFile(...args);
+    })
+  };
+});
+
+// Exercise the real service-file probe with an explicit OS; never inherit the
+// worker's HOME/XDG directories or depend on the machine running this test.
+const managedServiceMock = vi.hoisted(() => ({ platform: "linux" as NodeJS.Platform }));
+vi.mock("../src/managedService.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/managedService.js")>();
+  return {
+    ...actual,
+    managedProductionServicePath: (env: NodeJS.ProcessEnv) => actual.managedProductionServicePath(env, managedServiceMock.platform),
+    hasManagedProductionService: (env: NodeJS.ProcessEnv) => actual.hasManagedProductionService(env, managedServiceMock.platform)
   };
 });
 
@@ -125,7 +153,8 @@ vi.mock("../src/client/PostboxClient.js", async (importOriginal) => {
   };
 });
 
-import { getPostboxAutostartFailureDiagnostic } from "../src/autostart.js";
+import { ensurePostboxServerAutostarted, getPostboxAutostartFailureDiagnostic } from "../src/autostart.js";
+import { managedProductionServicePath } from "../src/managedService.js";
 import postboxExtension, { startRegistration } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -143,6 +172,12 @@ const askInput = {
   options: [{ value: "yes", label: "Yes" }]
 };
 
+beforeEach(() => {
+  // The entire autostart file takes the Linux branch even on macOS. The owned-
+  // service cases below additionally run the LaunchAgent branch explicitly.
+  managedServiceMock.platform = "linux";
+});
+
 afterEach(async () => {
   for (const shutdown of shutdowns.splice(0)) shutdown();
   resetExtensionModuleState();
@@ -150,6 +185,8 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.mocked(spawn).mockClear();
   childProcessMock.children.length = 0;
+  childProcessMock.onSpawn = undefined;
+  fsMock.beforeConfigRead = undefined;
   fsMock.packageLocalCliExists = true;
   postboxClientMock.options.length = 0;
   postboxClientMock.asks.length = 0;
@@ -160,6 +197,100 @@ afterEach(async () => {
 });
 
 describe("package-local Postbox server autostart", () => {
+  it.each(["linux", "darwin"] as const)("waits through a managed %s production service restart without spawning a detached replacement", async (platform) => {
+    managedServiceMock.platform = platform;
+    vi.useFakeTimers();
+    const env = await tempConfigEnv({ PI_POSTBOX_AUTOSTART_TIMEOUT_MS: "5000" });
+    const servicePath = managedProductionServicePath(env)!;
+    expect(servicePath).toBe(platform === "linux"
+      ? join(env.XDG_CONFIG_HOME!, "systemd", "user", "pi-postbox.service")
+      : join(env.HOME!, "Library", "LaunchAgents", "com.pi-postbox.server.plist"));
+    await mkdir(dirname(servicePath), { recursive: true });
+    await writeFile(servicePath, managedServiceMock.platform === "linux" ? "# Managed by pi-postbox-server service v1\n" : "<!-- Managed by pi-postbox-server service v1 -->\n");
+    const health = healthFetch({
+      "http://127.0.0.1:3500/healthz": healthResponse({ role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL })
+    });
+    vi.stubGlobal("fetch", health.fetch);
+    const harness = createPiHarness();
+    postboxExtension(harness.pi);
+    await withProcessEnv(env, async () => {
+      harness.emit("session_start", {}, { ...createSessionContext(harness.statuses), cwd: "/tmp" });
+      await vi.waitFor(() => expect(harness.statuses).toContain("Postbox unavailable"));
+      const pending = harness.askTool.execute("call-managed-restart", askInput);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+      await writeMetadata(env, { role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL, updatedAt: new Date().toISOString() });
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(pending).resolves.toMatchObject({ details: { status: "pending" } });
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["linux", "darwin"] as const)("on %s ignores foreign service ownership and leaves development autostart independent", async (platform) => {
+    managedServiceMock.platform = platform;
+    const env = await tempConfigEnv();
+    const servicePath = managedProductionServicePath(env)!;
+    await mkdir(dirname(servicePath), { recursive: true });
+    await writeFile(servicePath, "someone else's service\n");
+    const production = resolveServerProfile({ env, cwd: "/tmp" });
+    expect(ensurePostboxServerAutostarted(env, { profile: production }).status).toBe("started");
+    await writeFile(servicePath, managedServiceMock.platform === "linux" ? "# Managed by pi-postbox-server service v1\n" : "<!-- Managed by pi-postbox-server service v1 -->\n");
+    expect(ensurePostboxServerAutostarted(env, { profile: production }).status).toBe("supervised");
+    const development = resolveServerProfile({ env: { ...env, PI_POSTBOX_CONFIG_PATH: join(env.HOME!, "dev", "config.json") } });
+    expect(ensurePostboxServerAutostarted(env, { profile: development }).status).toBe("started");
+  });
+
+  it("reuses a healthy supervised production server for a Question without spawning", async () => {
+    const env = await tempConfigEnv();
+    const productionContext = { ...createSessionContext([]), cwd: "/tmp" };
+    await writeMetadata(env, { role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL, updatedAt: new Date().toISOString() });
+    const health = healthFetch({
+      "http://127.0.0.1:3500/healthz": healthResponse({ role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL })
+    });
+    vi.stubGlobal("fetch", health.fetch);
+    const harness = createPiHarness();
+    postboxExtension(harness.pi);
+    await withProcessEnv(env, async () => {
+      harness.emit("session_start", {}, productionContext);
+      await vi.waitFor(() => expect(postboxClientMock.started).toBe(1));
+      const result = await harness.askTool.execute("call-supervised", askInput);
+      expect(result).toMatchObject({ details: { status: "pending" } });
+      expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+      expect(getPostboxAutostartFailureDiagnostic(env)).toBeUndefined();
+    });
+  });
+
+  it.each(["before", "after"])("accepts a supervised production server when a competing child exits %s discovery", async (exitOrder) => {
+    vi.useFakeTimers();
+    const env = await tempConfigEnv({ PI_POSTBOX_AUTOSTART_TIMEOUT_MS: "5000" });
+    const health = healthFetch({
+      "http://127.0.0.1:3500/healthz": healthResponse({ role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL })
+    });
+    vi.stubGlobal("fetch", health.fetch);
+    const harness = createPiHarness();
+    postboxExtension(harness.pi);
+    await withProcessEnv(env, async () => {
+      harness.emit("session_start", {}, { ...createSessionContext(harness.statuses), cwd: "/tmp" });
+      await vi.waitFor(() => expect(harness.statuses).toContain("Postbox unavailable"));
+      const pending = harness.askTool.execute("call-bind-race", askInput);
+      await vi.waitFor(() => expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1));
+      const child = childProcessMock.children.at(-1)!;
+      const exit = () => {
+        // A Node CLI reports EADDRINUSE through exit 1, rather than spawn's error event.
+        child.exitCode = 1;
+        child.emit("exit", 1, null);
+      };
+      if (exitOrder === "before") exit();
+      await writeMetadata(env, { role: "production", instanceId: DEV_INSTANCE_ID, url: LOCAL_TARGET_URL, updatedAt: new Date().toISOString() });
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(pending).resolves.toMatchObject({ details: { status: "pending" } });
+      if (exitOrder === "after") exit();
+      expect(getPostboxAutostartFailureDiagnostic(env)).toBeUndefined();
+      expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+      expect(harness.statuses.join("\n")).not.toMatch(/autostart failed/i);
+    });
+  });
+
   it("ask_postbox with no reachable server spawns the package-local server, waits for healthy active-local metadata, registers, and sends the ask", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW_MS);
@@ -384,18 +515,42 @@ describe("package-local Postbox server autostart", () => {
       harness.emit("session_start", {}, createSessionContext(harness.statuses));
       await vi.waitFor(() => expect(harness.statuses).toContain("Postbox unavailable"));
 
-      const pending = harness.askTool.execute("call-timeout", { ...askInput, requestId: "ask-timeout" });
+      const controller = new AbortController();
+      let releaseConfigRead!: () => void;
+      const configReadGate = new Promise<void>((resolve) => { releaseConfigRead = resolve; });
+      let markConfigReadStarted!: () => void;
+      const configReadStarted = new Promise<void>((resolve) => { markConfigReadStarted = resolve; });
+      fsMock.beforeConfigRead = () => { markConfigReadStarted(); return configReadGate; };
+      const childSpawned = new Promise<void>((resolve) => { childProcessMock.onSpawn = resolve; });
+      const pending = harness.askTool.execute("call-timeout", { ...askInput, requestId: "ask-timeout" }, controller.signal);
       let settled = false;
-      pending.finally(() => {
-        settled = true;
-      });
-      await vi.waitFor(() => expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1), { interval: 1, timeout: 10 });
-      expect(settled).toBe(false);
+      void pending.then(() => { settled = true; }, () => { settled = true; });
+      try {
+        // Config/metadata lookup uses real I/O. It need not finish within 10ms
+        // on a loaded CI runner, and is separate from the child's health budget.
+        await configReadStarted;
+        await vi.advanceTimersByTimeAsync(100);
+        expect(vi.mocked(spawn)).not.toHaveBeenCalled();
+        expect(settled).toBe(false);
+        releaseConfigRead();
+        fsMock.beforeConfigRead = undefined;
+        await childSpawned;
+        expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+        expect(settled).toBe(false);
 
-      await vi.advanceTimersByTimeAsync(50);
-      await expect(pending).resolves.toMatchObject({ details: { status: "unavailable", requestId: "ask-timeout" } });
-      expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
-      expect((await pending).details.note).toMatch(/timed out|timeout|50ms/i);
+        await vi.advanceTimersByTimeAsync(50);
+        await expect(pending).resolves.toMatchObject({ details: { status: "unavailable", requestId: "ask-timeout" } });
+        expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+        expect((await pending).details.note).toMatch(/timed out|timeout|50ms/i);
+      } finally {
+        // Drain the tool before withProcessEnv restores HOME/config and before
+        // the next test clears spawn's history, even if an assertion fails.
+        controller.abort();
+        releaseConfigRead();
+        fsMock.beforeConfigRead = undefined;
+        await pending.catch(() => undefined);
+        childProcessMock.onSpawn = undefined;
+      }
     });
   });
 
@@ -486,7 +641,7 @@ describe("package-local Postbox server autostart", () => {
 async function tempConfigEnv(extra: NodeJS.ProcessEnv = {}): Promise<NodeJS.ProcessEnv> {
   const dir = await mkdtemp(join(tmpdir(), "pi-postbox-autostart-"));
   tempDirs.push(dir);
-  return { ...extra, PI_POSTBOX_CONFIG_PATH: join(dir, "config.json") };
+  return { HOME: dir, XDG_CONFIG_HOME: join(dir, "xdg-config"), ...extra, PI_POSTBOX_CONFIG_PATH: join(dir, "config.json") };
 }
 
 function createPiHarness() {
@@ -533,6 +688,8 @@ function createSessionContext(statuses: string[]) {
 
 async function withProcessEnv<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>): Promise<T> {
   const keys = [
+    "HOME",
+    "XDG_CONFIG_HOME",
     "PI_POSTBOX_CONFIG_PATH",
     "PI_POSTBOX_CONFIG_DIR",
     "PI_POSTBOX_URL",
@@ -557,7 +714,7 @@ async function writeMetadata(
   env: NodeJS.ProcessEnv,
   record: { role: TestLocalRole; instanceId: string; url: string; updatedAt: string; protocolVersion?: string }
 ): Promise<void> {
-  const profile = resolveServerProfile({ env });
+  const profile = resolveServerProfile({ env, ...(record.role === "production" ? { cwd: "/tmp" } : {}) });
   await mkdir(dirname(profile.metadataPath), { recursive: true });
   await writeFile(
     profile.metadataPath,
@@ -575,7 +732,9 @@ async function writeMetadata(
 
 function healthResponse(localTarget: TestLocalTarget) {
   const profile = resolveServerProfile();
-  const profileIdentity = { kind: profile.kind, id: profile.id } as const;
+  const profileIdentity = localTarget.role === "production"
+    ? { kind: "production" as const, id: "production" }
+    : { kind: profile.kind, id: profile.id };
   return createHealthResponse({
     startedAtMs: NOW_MS - 1_000,
     nowMs: NOW_MS,
