@@ -29,7 +29,7 @@ if (code.length)
 const format = files.filter(
   (p) =>
     /^scripts\/.*\.mjs$/.test(p) ||
-    /^(?:package\.json|(?:packages\/[^/]+|apps\/web)\/package\.json|\.oxlintrc\.json|\.github\/workflows\/ci\.yml)$/.test(
+    /^(?:package\.json|(?:packages\/[^/]+|apps\/web)\/package\.json|\.oxlintrc\.json|\.github\/workflows\/(?:ci|publish)\.yml)$/.test(
       p,
     ),
 );
