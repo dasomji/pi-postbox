@@ -54,3 +54,12 @@ A configured `PI_POSTBOX_URL` or config `serverUrl` is a preferred Postbox serve
 - The published tarball must include all runtime resources referenced by the Pi manifest and `bin` entry, including server build output and web UI assets.
 - Internal package imports must resolve correctly from the published package. Either internal workspace packages must be bundled into the tarball or runtime imports must be made package-relative.
 - Autostart creates a reusable background server process, not an operating-system service. It may outlive the Pi Session that started it so other local Pi Sessions can reuse it through active-local discovery.
+
+## Enforcement
+
+Package boundary: `package.json#files`, `package.json#bin`,
+`packages/server/test/packageDocs.test.ts#exposes the combined public Pi package and shell CLI metadata`.
+Autostart and preferred URL behavior: `packages/extension/src/autostart.ts#resolveAutostartCommand`,
+`packages/extension/src/autostart.ts#postboxAutostartTimeoutMs` and
+`packages/extension/src/serverTargetResolver.ts#resolveServerTarget`.
+Session affinity: `packages/extension/src/index.ts#createSessionStickyProfileResolver`.

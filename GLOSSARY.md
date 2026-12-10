@@ -70,3 +70,22 @@ See [ADR 0001](docs/adr/0001-pi-session-replacement-lifecycle.md) for preserved
 Questions across replacement and [ADR 0004](docs/adr/0004-fresh-question-chat-settings.md)
 for fresh Question Chat and shared defaults. Question Chat runtime cleanup does
 not cancel its durable Question.
+
+## Enforcement references
+
+Session identity and navigation: `packages/extension/src/index.ts#createPostboxNavigationGuard`,
+`packages/server/src/services/sessionStore.ts#SessionStore` and
+`packages/extension/test/lifecyclePreservationContract.test.ts#preserves reload identity while shutdown clears only ephemeral adapter resources`.
+Durable Question, owner, revision, gallery and Answer boundaries:
+`packages/server/src/services/requestStore.ts#RequestStore` and
+`packages/server/src/services/imageStore.ts#ImageStore`.
+Chat, fresh context, recovery and turn semantics:
+`packages/extension/src/questionChatRuntime.ts#PiQuestionChatRuntimeAdapter`,
+`packages/extension/src/questionChatRecoveryStore.ts#QuestionChatRecoveryStore`,
+`packages/server/src/services/questionChatRelay.ts#QuestionChatRelay` and
+`packages/server/src/services/settingsStore.ts#SettingsStore`.
+Profiles, preferred targets and autostart:
+`packages/extension/src/serverProfile.ts#resolveServerProfile`,
+`packages/extension/src/serverTargetResolver.ts#resolveServerTarget` and
+`packages/extension/src/autostart.ts#ensurePostboxServerAutostarted`.
+Evidence reference retention is a workflow convention, not a product guarantee.

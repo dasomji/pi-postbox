@@ -44,6 +44,7 @@ if (part !== "android") {
   npm("check:android-protocol-contract");
   run("npm", ["test"]);
   npm("build");
+  run("python3", ["scripts/check_refs.py"]);
   npm("smoke");
 }
 if (part !== "node") {

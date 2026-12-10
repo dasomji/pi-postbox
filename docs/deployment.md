@@ -39,10 +39,10 @@ With npm 12, dependency install scripts are blocked by default. Before starting
 the global server, explicitly build its native SQLite addon:
 
 ```bash
-npm run install --prefix "$(npm root -g)/@wienerberliner/pi-postbox/node_modules/better-sqlite3"
+npm --prefix "$(npm root -g)/@wienerberliner/pi-postbox/node_modules/better-sqlite3" run install
 ```
 
-For a checkout, use `npm run install --prefix node_modules/better-sqlite3` after
+For a checkout, use `npm --prefix node_modules/better-sqlite3 run install` after
 installing dependencies and before smoke verification/startup. For a Pi-managed
 install, use its actual package directory plus `node_modules/better-sqlite3` as
 the prefix. Repeat after an update if npm blocks the script again or SQLite
@@ -445,3 +445,24 @@ The credential-free smoke starts `node packages/server/dist/cli.js` with a tempo
 8. Test `/postbox-status` and `/postbox-answer` from the terminal as a fallback.
 9. Test the read-only `postbox_status` tool and confirm it reports status/open-question count without pending question contents.
 10. Run `/postbox` as a user command and confirm it opens the dashboard/browser. `/postbox` is user-only/manual browser-opening behavior and is not exposed as an LLM tool or agent side effect.
+
+## Enforcement references
+
+Access boundary: `packages/server/test/security.test.ts#browser-origin and payload safety`,
+`packages/extension/src/repositoryEvidenceTools.ts#createRepositoryEvidenceTools`.
+CLI/defaults/exposure: `packages/server/src/cli.ts#parseCliOptions`,
+`packages/server/src/cli.ts#main`, `packages/server/src/tailscaleServe.ts#exposePostboxWithTailscale`.
+Supervisor rendering/ownership/Node paths: `packages/server/src/service.ts#renderService`,
+`packages/server/src/service.ts#preferredServiceNodePath`,
+`packages/server/test/service.test.ts#refuses foreign files unless forced and never follows a service-file symlink`.
+Autostart and profile isolation: `packages/extension/src/autostart.ts#ensurePostboxServerAutostarted`,
+`packages/extension/src/serverProfile.ts#resolveServerProfile` and
+`packages/server/test/profileIsolation.integration.test.ts#keeps production and checkout development ports, databases, metadata, state, and shutdown isolated`.
+Shutdown: `packages/server/src/shutdown.ts#createShutdownHandler`,
+`packages/server/test/shutdown.integration.test.ts#drains state/Chat SSE, pending Chat HTTP and extension waits before closing SQLite`.
+Identity and static snapshots: `packages/server/src/runtimeIdentity.ts#getServerRuntimeBuild`,
+`packages/server/src/staticAssets.ts#snapshotUiAssets`.
+Public packaging/native addon validation: `packages/server/test/packageDocs.test.ts#packs the combined runtime without local Pi/cache/secret files`.
+Supervisor commands, host paths and npm lifecycle behavior are operator examples,
+not verified live installation state. Check local paths/tool behavior before use.
+Release health/rollback: [release guide](agents/release.md).

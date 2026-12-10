@@ -88,12 +88,27 @@ limits its shared cache to 32 MiB memory and 128 MiB disk.
 
 Implementation references: [Sharp bounded decoding](https://sharp.pixelplumbing.com/api-constructor/)
 and [metadata handling](https://sharp.pixelplumbing.com/api-output/).
-Android uses Coil 3.2.0 with OkHttp because its
-[Kotlin 2.1.20 / Compose 1.8 dependency baseline](https://coil-kt.github.io/coil/changelog/#320---may-13-2025)
-matches this repository; caching follows the [upstream loader documentation](https://coil-kt.github.io/coil/image_loaders/).
+Android image dependencies are selected in `apps/android/app/build.gradle.kts#dependencies`;
+caching follows the [upstream loader documentation](https://coil-kt.github.io/coil/image_loaders/).
 
 After a protocol/tool-schema upgrade, fully restart existing Pi sessions to replace
 retained protocol modules. The Android generated contract must match the server
 protocol exactly. See the [protocol guide](https://github.com/dasomji/pi-postbox/blob/main/docs/protocol.md)
 and [glossary](https://github.com/dasomji/pi-postbox/blob/main/GLOSSARY.md) for
 compatibility and terminology.
+
+## Enforcement references
+
+Input limits and preparation: `packages/protocol/src/images.ts#LocalQuestionImageSchema`,
+`packages/extension/src/imagePreparation.ts#prepareLocalImages`.
+Sanitization, staging, durability and retention:
+`packages/server/src/services/imageStore.ts#ImageStore`,
+`packages/server/src/services/requestStore.ts#RequestStore`,
+`packages/server/test/questionImages.integration.test.ts#creates ordered formats, replays without local files, revises atomically, preserves history and survives restart`,
+`packages/server/test/mediaDurability.integration.test.ts#keeps every immutable gallery, ID, bytes and cache validators across SIGKILL on the same state directory`.
+Media responses: `packages/server/src/routes/imageRoutes.ts#registerImageRoutes`.
+Client behavior: `apps/web/src/components/QuestionGallery.svelte#images`,
+`apps/android/app/src/main/java/dev/pi/postbox/question/QuestionGallery.kt#QuestionGallery`.
+Keyboard/touch/physical-device usability requires separate acceptance evidence;
+implementation alone does not prove it. External dependency versions are selected
+in `apps/android/app/build.gradle.kts#dependencies`, not this guide.

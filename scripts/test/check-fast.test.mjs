@@ -28,6 +28,8 @@ function selectionFixture() {
     execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
   for (const file of [
     "check-fast.mjs",
+    "check_refs.py",
+    "run-logged.mjs",
     "repository-readers.mjs",
     "check-repository-readers.mjs",
     "check-protocol-discipline.mjs",
@@ -88,6 +90,23 @@ function selectionFixture() {
     },
   };
 }
+
+test("reference gate reads staged references even when the worktree repairs them", () => {
+  const f = selectionFixture();
+  try {
+    const p = f.run(
+      "docs/guide.md",
+      "# Routing\n",
+      "Read `scripts/missing.mjs#main`.\n",
+      () => f.put("docs/guide.md", "# Repaired only in the worktree\n"),
+    );
+    assert.notEqual(p.status, 0, p.stdout + p.stderr);
+    assert.match(p.stdout + p.stderr, /missing file scripts\/missing.mjs/);
+    assert.match(p.stdout + p.stderr, /FAIL: check_refs/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
 
 test("docs-only changes discover and execute documentation-reading Vitest files", () => {
   const f = selectionFixture();
@@ -210,6 +229,8 @@ test("real hook checks indexed bytes, blocks a bad commit, and preserves partial
     });
     for (const file of [
       "check-fast.mjs",
+      "check_refs.py",
+      "run-logged.mjs",
       "repository-readers.mjs",
       "check-repository-readers.mjs",
       "check-docs.mjs",
@@ -229,7 +250,8 @@ test("real hook checks indexed bytes, blocks a bad commit, and preserves partial
       JSON.stringify(
         {
           scripts: {
-            "check:fast": "node scripts/check-fast.mjs",
+            "check:fast":
+              "node scripts/run-logged.mjs check:fast node scripts/check-fast.mjs",
             lint: "node scripts/lint.mjs",
             "lint:docs": "node scripts/check-docs.mjs",
             "hooks:install": "node scripts/install-hooks.mjs",
@@ -280,7 +302,11 @@ test("real hook checks indexed bytes, blocks a bad commit, and preserves partial
     });
     assert.notEqual(p.status, 0);
     assert.equal(git("rev-parse", "HEAD"), base);
-    assert.match(p.stdout + p.stderr, /syntax|parse|Unexpected/i);
+    const failureLog = (p.stdout + p.stderr).match(/; log: ([^;\n]+)/)?.[1];
+    const diagnostics = failureLog
+      ? readFileSync(failureLog, "utf8")
+      : p.stdout + p.stderr;
+    assert.match(diagnostics, /syntax|parse|Unexpected/i);
     git("reset", "-q", "HEAD", "scripts/bad.mjs");
     rmSync(join(root, "scripts/bad.mjs"));
     writeFileSync(

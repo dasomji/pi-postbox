@@ -1,103 +1,102 @@
-# Verification contract
+# Verification toolbox
 
-Run installs, builds and checks with Node 22.19+ after `npm ci`. Packaging tests support npm 10, 11 and 12, including lifecycle output before the pack JSON and npm 12's name-keyed records. npm 12 can block the SQLite native addon under its install-script policy. If the addon was blocked, explicitly build it with `npm run install --prefix node_modules/better-sqlite3`; this runs that package's install command without changing repository install-script policy. For a global install use the addon's directory inside the installed package as the prefix. Do not silently enable dependency scripts globally or in repository configuration.
+Install dependencies with `npm ci` using `package.json#engines`. Native SQLite
+repair for npm versions that block dependency scripts is described in
+[configuration](../configuration.md); never enable dependency scripts globally.
 
-| Rung | Exact invocation | Contract |
-| --- | --- | --- |
-| L0 | `npm run build && npm run test:scripts`; `npm run typecheck`; `npm run check -w @pi-postbox/web` | Focus tooling CLI tests, TypeScript and Svelte. `npm test` builds all runtime/UI output first. |
-| L1 | `npm run check:fast`; normal commits after hook installation | Export the Git index, check staged lint/format, applicable type gates, related tests and generated contract; Android unit tests for Android or uncertain paths. |
-| L2 | `npm run check:full -- --base origin/main` | All lint, docs links, typecheck, Svelte check, generated contract, protocol discipline, tests, build, isolated SQLite migrations/boot/journeys, and Android unit/lint/debug and instrumented-test APK assembly. Fetch a meaningful target base first. |
-| L3 | `npm run verify:app` | Coolify-only fresh build and isolated functional journeys, including stale-revision refusal and verified teardown. Refuses any nonempty `CI`. Visual browser/device checks below remain separate. |
-| L5 | GitHub `validate` and `android` | Ubuntu, Node 22/npm 10; JDK 17 for Android. Both jobs together implement L2. |
+## Checks
 
-`npm run lint:docs` checks relative file links, image links, defined reference links and Markdown heading/HTML anchors over tracked Markdown. HTTP(S), other external schemes and code examples are ignored. Undefined CommonMark references render as text, so are not links. This check does not format Markdown. Run it again after documentation merges.
+Estimates are warm-cache planning ranges, not guarantees. Each listed check prints
+one result line and stores full stdout/stderr in ignored `.kitchen/logs/` through
+`scripts/run-logged.mjs#child`. Nested checks stream into the owning log. On failure,
+read the reported log before retrying. Logs may contain synthetic fixture data;
+review before sharing. The wrapper preserves nonzero status and forwards interrupts
+so child teardown can finish (`scripts/test/run-logged.test.mjs#SIGINT is forwarded and the wrapper waits for child cleanup`).
 
-`npm run lint` first runs `version:check` to validate manifests, internal workspace pins, lockfile, current app-version docs and Android fixture identity, and reject literal versioned build IDs in tests. It then runs Oxlint correctness checks on tracked TS, JS/MJS and Svelte, and Prettier check-only on `scripts/**/*.mjs`, root/workspace manifests, `.oxlintrc.json`, `ci.yml` and `publish.yml`. No command silently fixes files. Generated/declaration files, build/dependency/vendor trees, Android build output and Markdown are excluded. Existing code has seven rule exceptions in `.oxlintrc.json`: unused variables/expressions, useless escapes/spreads, control regex, unsafe optional chaining and this-alias. Other correctness rules still fail. TS/Svelte formatting and general JSON/YAML formatting outside those listed paths are not gates; `tsc -b` and `svelte-check` remain the type gates. To reproduce the baseline formatting commit from its parent, run `npm exec --yes --package=prettier@3.9.10 -- prettier --write 'scripts/*.mjs'`. It changes only existing scripts; no Markdown.
-
-## Index snapshots and partial staging
-
-Fast exports indexed bytes to `/tmp/postbox-index-*`, creates independent Git metadata with read-only access to the original object store, and removes the snapshot in `finally`. It never stashes, rewrites, stages or resets the live worktree/index. Compilation and test outputs stay in the snapshot. External installed dependencies are shared; workspace symlinks point into the snapshot, so staged source/build output cannot resolve through live workspace packages. Installed dependency versions must match the staged lock; otherwise the check fails and asks for the matching install.
-
-The hook also bootstraps its npm command and standalone runner from the index. Unstaged changes to either cannot alter that commit's checks. Git's hook/index variables are removed for nested tooling and fixtures. Renames count as deletion plus addition; deletions and unknown/uncertain paths select the broader Node suite, both type gates, generated contract and Android unit tests. A run with no staged diff also selects the broader suite. Known TS/Svelte source changes use `vitest related`; a trustworthy empty related report falls back to the full suite. Related-test failures never pass. Build protocol before related tests; the complete test suite builds every runtime/UI package before execution. The test runner discovers Vitest’s actual file inventory, runs ordinary files by explicit paths, then runs the packaging/smoke and state-liveness integration files serially. CLI `--exclude` does not reliably apply to this multi-project config, so it is not used for this boundary. Related cases also run serially. Packaging tests rebuild during `npm pack`, and concurrent smoke verification must never inspect a process predating that rebuild.
-
-Every non-broad selection (including docs-only, Android-only and related-source runs) builds and serially runs the tracked Vitest files with a first-line `// postbox:reads-repository` marker. Filesystem reads are invisible to `vitest related`; mark tests that inspect repository sources, docs, manifests, build output or repository-reading helpers such as `android-contract-inputs.mjs`. The reader guard runs in lint (including CI) and directly in the index snapshot. It rejects unmarked tests with recognizable repository roots, relative `import.meta` paths, repository path literals combined with reads, raw/URL asset imports, subprocess calls naming repository paths, or transitive script/test helpers that read files (up to eight import levels / 64 modules per test). Audited temp/mock readers use `// postbox:reads-fixtures-only -- <reason>`; that declaration cannot override recognizable direct repository reads, asset imports, repository-root resolution or reading helpers. For tests without an audited fixtures-only declaration, unexplained repository-path mentions, unfamiliar filesystem access, and missing helpers or helper-scan limits force the broader Node/type/contract/Android gates, even on docs-only changes. This is a conservative static guard, not full data-flow analysis: review new read APIs, computed paths and helper changes with their declarations. Discovery, guard and execution use indexed bytes, so unstaged edits cannot remove coverage. Existing `apps/` Android and `*.static.test.ts` source lists remain fallbacks.
-
-Docs-only changes run lint, indexed protocol fixture/server identity validation and docs links, then the marked reader tests. Agent instruction files select the broader gates. Android-only changes run staged lint, protocol discipline, the build/marked reader tests, all Vitest files under `apps/` serially and `testDebugUnitTest`; protocol/contract inputs, including hand edits to `GeneratedPostboxProtocolContract.kt`, also run generated-contract validation. Fast Android checks intentionally use all JVM unit tests, since Kotlin dependency selection is uncertain; they omit lint/assembly, which remain mandatory L2 gates.
-
-To reproduce partial staging safely in a disposable clone: stage a valid Markdown edit, then add an unstaged link to a missing file in the same document. The hook must pass and leave that unstaged link intact. Conversely, stage invalid JS, repair it without staging, and attempt a commit: the hook must reject it and leave HEAD unchanged. After `npm run build`, `npm run test:scripts` automates both cases through actual Git commits and also verifies that a direct hook run preserves the index byte-for-byte.
-
-## Hooks
-
-Run `npm run hooks:install` only in a dedicated clone. It sets clone-local `core.hooksPath=.githooks`, refuses conflicting effective settings (including empty values), preserves any non-sample hook and refuses clones with linked worktrees because their config is shared. Installation is explicit; no `prepare` side effect. Do not install from the implementation worktree or Daniel's shared clone. A repeated identical installation is allowed. Integrate conflicts explicitly with the clone owner rather than deleting existing hooks. Undo a newly created setting with `git config --local --unset core.hooksPath`; preserve a setting that predates your installation.
-
-## Full contract, bases and CI partitions
-
-Local all-platform check: `npm run check:full -- --base origin/main`. Protocol discipline compares the PR target's merge-base to HEAD. The `--base` and `--push` values must be nonempty and must not start with `-`; self comparisons, missing/invalid commit refs and comparisons with no changed paths are also errors. The wrapper forwards `--base` explicitly so a value cannot become a protocol CLI mode flag. For local indexed validation use `node scripts/check-protocol-discipline.mjs --staged`, which compares index to HEAD and reads only indexed fixture/source/docs bytes. An explicit staged comparison with no changes is reported as such, not disguised as a release comparison.
-
-On PRs `validate` runs `npm run check:full -- --part node --base "origin/$GITHUB_BASE_REF"`; checkout fetches full history. Main pushes use `npm run check:full -- --part node --push "$POSTBOX_BEFORE_SHA"`, with `github.event.before` supplied in that environment variable. Push mode compares that exact previous SHA directly with HEAD, covering every commit in a multi-commit push. An all-zero initial SHA or an unavailable previous commit (for example after a force-push) fails closed with a recovery message. Never substitute `origin/main` after checkout of the same push.
-
-For recovery, select **CI → Run workflow**, choose the affected revision/branch, and supply the required `base` input with a reviewed nonzero 40-hex SHA or a ref beginning `refs/` or `origin/` available in the checkout history. The dispatch step rejects all other forms (including empty values, mode flags, short SHAs and unqualified refs such as `HEAD`) before starting gates. The `workflow_dispatch` validate step runs `npm run check:full -- --part node --base "$POSTBOX_BASE_REF"`, using that input; it compares the supplied base's merge-base with HEAD and rejects invalid/self/empty comparisons. The Android job runs its usual full partition. Confirm the selected revision still matches the failed push before relying on the result. Rerunning the original push event alone keeps the same zero/unavailable `before` SHA and cannot recover it. PR runs share a group per PR and cancel older in-progress runs. Every non-PR run uses its unique run ID as the group, preserving both pending and running main-push/manual recovery comparisons; GitHub cannot replace an older pending push in a shared group.
-
-The Node partition runs protocol discipline, lint, docs links, `npm run typecheck`, web `check`, generated Android contract validation, `npm test`, `npm run build`, and `npm run smoke`. The Android job runs `npm run check:full -- --part android`: generated contract validation plus `npm run check:android`. The all-platform default runs both partitions. Neither job calls host-only `verify:app`; no tailnet/service mutations occur. Android failure reports are uploaded.
-
-`publish.yml` listens for completed **CI** runs on `main`. Only successful runs from this repository's `push` or reviewed `workflow_dispatch` recovery events can release; both unconditional `validate` and `android` jobs must pass. PR, failed and cancelled runs cannot publish. The tested `head_sha` must also equal the publish run's default-branch SHA; superseded CI completions skip release. Both release jobs explicitly check out and verify that tested SHA, keeping package contents and npm provenance on the same revision. To recover a superseded revision, carry the intended changes forward to `main` and pass CI there.
-
-Publishing retains its existing release checks and runs under a per-version concurrency group. Reruns and successful main-branch recovery dispatches check `npm view <package>@<version>` before publishing. An already published version skips cleanly only when its registry `gitHead` matches the release SHA; a different or missing `gitHead` fails as version reuse for a different repository state. Only a confirmed registry E404 permits publication; other lookup errors fail closed. Before publishing, npm `dist-tags.latest` must be a valid semantic version no greater than the release version, preventing an old publish rerun from moving `latest` backwards. OIDC (`id-token: write`) is scoped to the publish job, with explicit provenance. The trusted-publisher workflow remains `publish.yml`, so no npmjs.com binding change is needed. Never run `npm publish` as verification.
-
-CI and publish explicitly request `packages: platform-tools` from `android-actions/setup-android@v3`: its default also requests the legacy `tools` package, which Google's SDK repository no longer supplies (observed 2026-11-06). The [action still installs command-line tools and accepts SDK licences](https://github.com/android-actions/setup-android/blob/v3/README.md); [Gradle downloads missing platform/build-tools packages after licence acceptance](https://developer.android.com/studio/intro/update#download-with-gradle). Publish controls retain the [one-way-door review boundary](doors.md).
-
-Android prerequisites: JDK 17 in CI; this Coolify host has JDK 21 and `~/Android/Sdk` (compile/target SDK 36, accepted SDK licences). `npm run check:android` respects `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then that host default. It executes `./apps/android/gradlew -p apps/android --no-daemon --build-cache testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`. Fast uses `npm run check:android -- --unit`. The full check compiles instrumented tests and their dependencies without running an emulator in CI. Fast checks run JVM tests only. These are JVM/build checks, not device/visual proof. The Gradle build cache allows fresh index snapshots to reuse matching compiled tasks; tasks still validate their inputs. The SDK is never installed into product storage or tracked source.
-
-## Android emulator on Coolify
-
-Checked 2026-11-07. The SDK and AVDs live on the mounted volume, behind symlinks from the default paths:
-- `~/Android` links to `/mnt/HC_Volume_107277412/dev-storage/android/Android`.
-- `~/.android/avd` links to `/mnt/HC_Volume_107277412/dev-storage/android/avd`.
-
-`ANDROID_HOME`, `ANDROID_SDK_ROOT` and `ANDROID_AVD_HOME` are unset; the defaults resolve through those symlinks.
-
-The VM has **no `/dev/kvm`**: the CPU exposes no `svm`/`vmx` because nested virtualization is off. Group membership or paths cannot fix that. Because of it, the x86_64 AVDs `postbox_api30`/`postbox_api36` and the default T3 `device_open` boot both exit with "x86 emulation currently requires hardware acceleration!".
-
-Use the x86 AVD **`postbox_api26_tcg`** instead. It runs API 26, the app's minSdk, in software. Start it yourself:
-
-```sh
-~/Android/Sdk/emulator/emulator -avd postbox_api26_tcg -accel off -gpu swiftshader_indirect -no-window -no-audio -no-boot-anim -no-snapshot -port 5554
-```
-
-It boots in about 90 s. Wait for `adb -s emulator-5554 shell getprop sys.boot_completed` to print `1`. Then `device_list` shows it as `emulator-5554` (host `local`); pass that id to `device_open`, not the AVD name.
-
-The app reaches the host as `http://10.0.2.2:<port>/`.
-
-Expect slow input. A "System UI isn't responding" dialog is load from software emulation, not a product failure. Choose **Wait** (`agent-device alert dismiss`) and let the guest's `/proc/loadavg` settle before you enter text.
-
-Leave the emulator running for the next verifier. Never download images or change mounts to work around this.
-
-## Isolated functional journey and freshness
-
-`npm run verify:app` builds this checkout, then runs the packaged smoke. It selects a free loopback port and explicitly refuses the production 32187/development 45795 ports. The server has an owned `/tmp/pi-postbox-smoke-*` directory, SQLite database, config and HOME/XDG paths; inherited Postbox overrides are removed and Tailscale is off. It never targets `~/.pi-postbox` or an already running server.
-
-The smoke compares health version/build hash with the compiled runtime, requires process launch after compiled CLI/UI output, and reports PID, OS process start time, launch time, exact build/protocol/version, URL and state/database paths. Journeys cover creating a Question, ordered batch/parent references, Answer, History/revision, stale revision refusal, reconnect/restart, galleries/image replay and revision media. It also applies legacy SQLite migration fixtures and checks Chat, owner takeover and capacity behavior using fake adapters without model credentials.
-
-Finally and SIGINT/SIGTERM share one teardown promise. Teardown closes clients, terminates every recorded server PID (bounded SIGKILL escalation), verifies PIDs are gone, removes state and verifies absence. Cleanup failures fail the command. OS SIGKILL cannot execute cleanup; inspect only paths/PIDs printed for that fixture. `npm run smoke` requires a completed build and is CI-safe; `verify:app` always rebuilds and refuses CI.
-
-The verifier separately runs L3 visuals at the same SHA: shared T3 browser (`preview_status`, then shared tab tools) for Question creation, ordered Answer flow, keyboard/mobile layout, immutable History, stale-answer handling, reconnect and gallery navigation/retry; T3 device tools (`device_list`, `device_open`, bound `agent-device`, `device_screenshot`) for native Android equivalents. Use T3 tools for UI interaction, never hidden adb UI automation. JVM tests and loopback HTTP do not prove device usability or tailnet reachability. No login is required by this application. Pi schema-registration changes require session reload; this tooling migration does not change the protocol/schema or Android version.
-
-## Runtime evidence and packaging
-
-Initial Coolify measurements: packaged smoke 16.74 s; cold Android unit/lint/assembly 220.27 s on JDK 21; the first all-serial Vitest trial took 255.46 s and prompted the selective integration serialization described above; interrupted real-smoke cleanup test 3.4–11.1 s under varying host load. The wrapper prints total elapsed time for each fast/full/app run. They are observations, not CI promises; cold SDK/dependency caches cost more. The initial conservative all-serial broad snapshot trial took 411.29 s (417.04 s wall time). Uncertain paths deliberately pay for the full Node suite and JVM unit tests.
-
-Historical round-2 measurements with the old filesystem-text selector on Coolify at `f61c3d67f97b5def4ef310e9f199e17fc1c1cd6a` (npm 10.9.4, disposable `/tmp` clone with installed dependencies shared): a staged README-only edit passed in **84.82 s** (**86.04 s** wall), running 21 Vitest files / 146 tests; a staged `MainActivity.kt`-only comment passed in **140.33 s** (**141.62 s** wall), running the reader/app tests plus Android JVM unit tests. The clone was deleted afterwards. These measurements include builds and real packaging tests; the selector included temp/mock readers as well as repository readers.
-
-POSTBOX-8 measurements on **2026-12-08**, macOS arm64 / Apple M5 Pro (18 cores), Node **22.23.5**, npm **10.9.9**, JDK **17**: a disposable local clone with its own `npm ci`, no installed hooks, and one staged comment/text edit at a time. Each run exported a fresh index snapshot; dependency/SDK caches were warm, and other workers shared the machine, so timings are noisy. The clone was removed after measurement.
-
-| Staged edit | `check:fast` elapsed | Wall time | Executed tests |
+| Check | Command | Coverage / when | Rough runtime / full log volume |
 | --- | --- | --- | --- |
-| `README.md` only | **44.35 s** | **44.54 s** | 13 repository-reader files / 60 tests |
-| `MainActivity.kt` only | **52.50 s** | **52.79 s** | 31 reader/app files / 178 tests, plus Android JVM unit tests |
-| `packages/server/src/runtimeIdentity.ts` only | **37.53 s** | **37.72 s** | 3 related files / 11 tests, then 13 reader files / 60 tests |
+| Fast | `npm run check:fast` | Every commit: indexed lint/format, applicable type gates, related-or-full tests, repository readers, protocol discipline, generated contract and conservative Android JVM fallback; always kitchen references. | About 1–10 min depending on selection/cache; hundreds to thousands of lines. |
+| Full | `npm run check:full -- --base origin/main` | Before handoff: all CI gates, including isolated SQLite migration/boot/journeys and Android JVM/lint/debug and instrumented-test APK assembly. | About 5–20 min; thousands of lines. |
+| Tooling | `npm run build` then `npm run test:scripts` | Hook/runner/selector/base/logging changes; conflict preservation, staged-byte isolation, commit rejection, fail-closed comparisons and cleanup. | About 1–3 min; hundreds of lines. |
+| Functional | `npm run verify:app` | Linux host check after runtime/storage/packaging changes: rebuild then real isolated smoke, freshness and cleanup. Refuses CI. | About 1–3 min; hundreds of lines. |
+| Smoke | `npm run smoke` after build | CI-safe isolated functional journey without another rebuild. | About 20–90 s; hundreds of lines. |
+| Android | `npm run check:android` (or `-- --unit`) | Native/protocol changes; full JVM/lint/APK gates or fast JVM selection. | About 1–10 min; hundreds of lines. |
+| Package | `node scripts/run-logged.mjs package npm pack --dry-run --json` | Release/package/build changes: inspect shipped whitelist after build; never publish during verification. | About 15–60 s; hundreds of lines. |
 
-The target on this machine with installed dependencies and warm tool caches is **about 60 seconds for docs-only and ordinary source edits**, and **about 90 seconds for Android-only edits**. These measurements meet those targets; cold caches, network-dependent packaging installs, shared load and broader fallback runs can exceed them. The table measures the initial 13-reader POSTBOX-8 selection. Review then identified real checkout metadata reads in `extension.test.ts`; its corrected marker brings the final selection to **14**. The final selection retains twelve of the old 21 matches, adds Android contract inputs and packaged smoke acceptance, and omits nine temp/mock-only matches. These historical timings do not include the restored extension suite. Full-suite and related-test coverage remain in place.
+Gate definitions: `scripts/check-fast.mjs#run`, `scripts/check-full.mjs#run`,
+`scripts/check-android.mjs#sdk`, `scripts/verify-app.mjs#run`,
+`scripts/smoke-postbox.mjs#main` and `package.json#scripts`.
+`npm run lint:docs` checks all tracked Markdown links and anchors
+(`scripts/check-docs.mjs#check`); the unchanged kitchen checker adds paths,
+symbols and package scripts (`scripts/check_refs.py#main`). Both remain gates.
+Lint/type/format policy is defined in `scripts/lint.mjs#run`, `.oxlintrc.json` and
+`package.json#typecheck`, rather than duplicated here.
 
-Keep receipts and logs in ignored `.kitchen/`, and screenshots/media in ignored `evidence/` or external storage. Record full SHA, actual result, UTC time, command and duration. Upload sanitized visual evidence using `evidence put` in the verifier role; L4 review, L5 CI and merge approval belong to the parent workflow.
+## Index snapshots and hooks
 
-Run `npm pack --dry-run --json` after the build and inspect its whitelist: root README and manifest, `docs/question-images.md`, extension source/manifest, protocol dist/manifest, server dist/manifest (and npm's automatic license). Agent instructions, glossary, `docs/agents`, `docs/work`, `.kitchen`, evidence and Android files must be absent. A dry run does not publish.
+Fast checks export indexed bytes with independent Git metadata. Build output and
+workspace links belong to the snapshot; dependencies must match the staged lock.
+The live index/worktree is never stashed or rewritten. Deletions, unknown paths,
+uncertain readers and an empty staged diff select broad gates. Known source edits
+use related tests, falling back to the full suite on a trustworthy empty report.
+Related failures remain failures. See `scripts/check-fast.mjs#snapshot`,
+`scripts/repository-readers.mjs#repositoryReaders` and
+`scripts/test/check-fast.test.mjs#real hook checks indexed bytes, blocks a bad commit, and preserves partial staging`.
+
+Run `npm run hooks:install` in a dedicated clone. It preserves conflicting settings
+and existing hooks and refuses linked-worktree clones; do not install in Daniel's
+shared clone (`scripts/install-hooks.mjs#existing`, `scripts/install-hooks.mjs#trees`).
+The hook bootstraps the npm command, runner and logger from the index
+(`.githooks/pre-commit#bootstrap`). Unstaged edits cannot replace the indexed gate.
+Undo only a setting you installed with `git config --local --unset core.hooksPath`.
+
+## Full comparison and CI
+
+Use a meaningful PR target for `--base`; CI main pushes use `--push` with the exact
+previous push SHA. Invalid/self/empty comparisons fail closed. For indexed work,
+`node scripts/check-protocol-discipline.mjs --staged` compares index to HEAD.
+Enforcement: `scripts/check-protocol-discipline.mjs#comparison`,
+`scripts/test/check-full.test.mjs#full contract rejects empty and option-shaped comparison values before gates` and
+`packages/server/test/protocolDiscipline.test.ts#rejects a health fixture/server package version mismatch independently of protocol version`.
+
+Ubuntu CI runs full Node and Android partitions for PRs and main pushes
+(`.github/workflows/ci.yml#validate`, `.github/workflows/ci.yml#android`).
+Local partitions are `npm run check:full -- --part node --base origin/main` and
+`npm run check:full -- --part android`; both are required for full coverage.
+Preserve both jobs and every existing gate. Node logs are uploaded after each run;
+Android failure reports include the check log (`.github/workflows/ci.yml#path`).
+
+If a push has a zero or unavailable previous SHA, use **CI → Run workflow** on the
+affected revision with a reviewed nonzero full SHA or available `refs/` / `origin/`
+ref as `base`. Confirm the revision before relying on recovery; rerunning the same
+broken push event cannot repair its input. Dispatch validation and concurrency are
+in `.github/workflows/ci.yml#workflow_dispatch` and
+`scripts/test/check-full.test.mjs#recovery workflow validates its environment base before invoking gates`.
+Release health and rollback are in [release.md](release.md).
+
+## Functional isolation and declared absences
+
+The smoke selects a free loopback port and owns its temporary HOME/XDG/config,
+SQLite and media state, with push/exposure disabled. It compares compiled identity
+and process freshness, exercises ordered Questions/Answers, History/revisions,
+stale writes, reconnect/restart, galleries, legacy migrations and fake-adapter Chat,
+then verifies PID and storage cleanup. SIGINT/SIGTERM share teardown; SIGKILL cannot
+clean up. Inspect only the fixture's reported paths/PIDs after interruption.
+Enforcement: `scripts/smoke-postbox.mjs#main`, `scripts/smoke-postbox.mjs#cleanup`,
+`scripts/test/smoke-teardown.test.mjs#interrupting the real smoke removes its server/state and leaves default home data untouched`.
+
+Device usability, visual interaction, real tailnet reachability, physical-device
+TalkBack/IME/notification routing and real model/push-provider delivery are absent
+from ordinary CI: they require hardware, network or credentials. Android CI assembles
+instrumented tests but does not execute a device. These limits do not remove the
+existing database/journey checks. Account seeding is inapplicable because there is
+no app login (`packages/server/src/app.ts#createPostboxApp`).
+
+For a requested browser/device acceptance journey, use shared T3 browser/device
+tools and the exact tested build. JVM/HTTP success does not prove usability. See
+[Android gotchas](android.md#remaining-device-proof). Upload sanitized evidence
+outside git and list command, commit, result, duration and evidence/log in the PR;
+there is no separate receipts file. `package.json#files` and
+`packages/server/test/packageDocs.test.ts#packs the combined runtime without local Pi/cache/secret files`
+define the public artifact boundary. Agent docs, tooling, logs and Android must not
+ship in the npm artifact.
