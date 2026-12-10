@@ -9,3 +9,9 @@ Pi Postbox allows `pi-postbox-server` to best-effort expose the dashboard throug
 ## Consequences
 
 Postbox now owns a narrow Tailscale Serve integration rather than requiring an external wrapper for the common Tailnet-private case. The integration must stay idempotent, inspect existing Serve state before mutation, and treat every Tailscale failure as an operator diagnostic instead of a server startup failure. Remote Pi machines still opt in explicitly by setting `PI_POSTBOX_URL` from startup/status output; Postbox does not push configuration or perform cross-machine discovery.
+
+## Enforcement
+
+Enforcement: `packages/server/src/tailscaleServe.ts#exposePostboxWithTailscale`,
+`packages/server/test/tailscaleServe.test.ts#describe` and
+`packages/server/src/cli.ts#main`.

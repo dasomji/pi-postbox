@@ -23,8 +23,8 @@ server during recovery.
 
 This sacrifices machine-global automatic dev failover to prevent production data
 migrations, mixed static/API builds and unrelated sessions being redirected.
-Concurrent worktrees need explicit distinct API ports (default development 45795,
-production 32187); an occupied API port fails instead of stopping production.
+Concurrent worktrees need explicit distinct API ports; an occupied API port
+fails instead of stopping production (`scripts/dev.mjs#choosePort`).
 
 ## Evidence and lineage
 
@@ -36,3 +36,10 @@ The original requirement is [GitHub #85](https://github.com/dasomji/pi-postbox/i
 The older [routing plan](https://github.com/dasomji/pi-postbox/blob/1529347528fda310869ed6221af2c136e589260d/docs/plans/2026-06-15-001-feat-active-local-postbox-routing-plan.md)
 and [brainstorm](https://github.com/dasomji/pi-postbox/blob/1529347528fda310869ed6221af2c136e589260d/docs/brainstorms/2026-06-15-postbox-self-healing-local-port-requirements.md)
 remain history, not the current precedence contract.
+
+## Enforcement
+
+Enforcement: `packages/extension/src/serverProfile.ts#resolveServerProfile`,
+`packages/extension/src/serverTargetResolver.ts#verifyHealth`,
+`scripts/dev.mjs#choosePort` and
+`packages/server/test/profileIsolation.integration.test.ts#describe`.

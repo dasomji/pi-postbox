@@ -27,10 +27,10 @@ With npm 12, dependency install scripts are blocked by default. Before starting
 the global server, explicitly build its native SQLite addon:
 
 ```bash
-npm run install --prefix "$(npm root -g)/@wienerberliner/pi-postbox/node_modules/better-sqlite3"
+npm --prefix "$(npm root -g)/@wienerberliner/pi-postbox/node_modules/better-sqlite3" run install
 ```
 
-For a checkout, use `npm run install --prefix node_modules/better-sqlite3` after
+For a checkout, use `npm --prefix node_modules/better-sqlite3 run install` after
 installing dependencies and before smoke verification/startup. For a Pi-managed
 install, use its actual package directory plus `node_modules/better-sqlite3` as
 the prefix. Repeat after an update if npm blocks the script again or SQLite
@@ -199,3 +199,19 @@ PI_POSTBOX_DATABASE=/tmp/pi-postbox.sqlite node packages/server/dist/cli.js
 # The default URL is fixed; startup fails if 32187 is already busy.
 curl <printed-url>/healthz
 ```
+
+## Enforcement references
+
+CLI flags, defaults and status: `packages/server/src/cli.ts#parseCliOptions`,
+`packages/server/src/cli.ts#main` and `packages/server/test/cli.test.ts#describe`.
+Serve: `packages/server/src/tailscaleServe.ts#exposePostboxWithTailscale`.
+Extension configuration and profiles: `packages/extension/src/config.ts#defaultConfigPath`,
+`packages/extension/src/serverProfile.ts#resolveServerProfile`,
+`packages/extension/src/serverTargetResolver.ts#resolveServerTarget`,
+`packages/extension/src/index.ts#createWaitForPostboxTool`.
+Push configuration: `packages/server/src/services/pushStore.ts#PushStore`,
+`packages/server/src/services/fcmSender.ts#FcmSender` and
+`packages/server/test/pushRoutes.test.ts#describe`.
+Health: `packages/server/src/runtimeIdentity.ts#getServerRuntimeBuild`.
+External npm lifecycle behavior is a limitation of the installed npm version;
+`packages/server/test/packageDocs.test.ts#readDryRunPackPaths` checks local packaging.

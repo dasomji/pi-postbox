@@ -38,3 +38,12 @@ The [historical reduction plan](https://github.com/dasomji/pi-postbox/blob/15293
 and [comparison](https://github.com/dasomji/pi-postbox/blob/1529347528fda310869ed6221af2c136e589260d/docs/audits/2026-08-15-postbox-verbose-output-reduction.html)
 record the alternatives and their restart/specification costs. Current wire limits
 and semantics remain in [protocol.md](../protocol.md).
+
+## Enforcement
+
+Enforcement: `packages/server/src/services/requestStore.ts#RequestStore`,
+`packages/server/src/services/paginationCursor.ts#decodePaginationCursor`,
+`packages/server/src/services/sessionStore.ts#SessionStore`,
+`packages/server/test/outputReductionTransport.test.ts#describe`,
+`packages/server/test/questionDiscovery.test.ts#describe` and
+`packages/server/test/ownershipTransfer.test.ts#describe`.

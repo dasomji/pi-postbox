@@ -10,3 +10,11 @@ rules: the kitchen `trust` skill (repo-contract K7).
 - Scope: this PR and its npm publish.
 - Rule: none.
 - Link: https://github.com/dasomji/pi-postbox/pull/139
+
+## 2026-12-10 · Contract adoption verification toolbox
+- Case: contract adoption changes agent guidance and verification tooling for a public npm package. Existing hook, CI, packaging and Android gates must remain effective; publication remains the parent's responsibility after review.
+- Proposal: implement the repository-specific toolbox in the migration gap list, with full check logs, the kitchen reference checker and explicit device/network coverage limits.
+- Decision: Daniel, standing migration instructions in IMPLEMENT.md: "implement the toolbox your gap list proposes (check:fast, check:full, declared absences with reasons). List it in the PR; Daniel objects only where he disagrees. Never remove, skip or weaken an existing test, hook, CI job or gate."
+- Scope: Daniel's standing permission of 2026-12-10 for this migration; no merge or publication permission.
+- Rule: none.
+- Link: https://github.com/dasomji/pi-postbox/compare/main...kitchen/contract-v5

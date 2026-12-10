@@ -1,5 +1,9 @@
 # Full Pi Session transcript mirroring
 
+Decider: agent: gpt-6.1-sol, high, Codex harness. Retained the existing non-goal
+during contract adoption; the historical source does not identify its original
+human decider.
+
 Postbox tracks presence and structured human decisions. It does not stream or
 store the originating Pi Session transcript as a general coding dashboard. That
 would expand stored private material and couple decision delivery to harness
@@ -15,3 +19,7 @@ Sources: [original product boundary](https://github.com/dasomji/pi-postbox/blob/
 [Question Chat non-goals](https://github.com/dasomji/pi-postbox/blob/1529347528fda310869ed6221af2c136e589260d/docs/prd/postbox-question-chat.md#out-of-scope),
 [privacy regressions](../../packages/server/test/questionChat.test.ts).
 This does not prohibit extension-host recovery of its own private Chat session.
+
+Enforcement: `packages/server/src/services/questionChatRelay.ts#QuestionChatRelay`,
+`packages/server/test/questionChat.test.ts#describe` and
+`packages/extension/src/questionChatRuntime.ts#PiQuestionChatRuntimeAdapter`.

@@ -19,8 +19,8 @@ async function fixture(platform: NodeJS.Platform = "linux"): Promise<ServiceRunt
   roots.push(home);
   return {
     platform, home, configHome: join(home, "xdg-config"),
-    nodePath: "/home/dev/.local/share/mise/installs/node/22.22.2/bin/node",
-    nodeVersion: "22.22.2", cliPath: "/home/dev/.npm/lib/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js", uid: 501
+    nodePath: join(home, "runtime", "bin", "node"),
+    nodeVersion: "22.22.2", cliPath: join(home, ".npm/lib/node_modules/@wienerberliner/pi-postbox/packages/server/dist/cli.js"), uid: 501
   };
 }
 

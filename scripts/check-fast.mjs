@@ -224,6 +224,7 @@ try {
       ]);
     if (android || broad) npm("check:android", "--", "--unit");
   }
+  run("python3", ["scripts/check_refs.py"]);
   console.log(
     `PASS check:fast (${((performance.now() - started) / 1000).toFixed(2)}s; index snapshot)`,
   );

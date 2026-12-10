@@ -50,13 +50,11 @@ test("recovery workflow validates its environment base before invoking gates", (
     resolve(root, ".github/workflows/ci.yml"),
     "utf8",
   );
-  const step = workflow
-    .split("- name: Full Node contract (reviewed recovery base)")[1]
-    .split("\n  android:")[0];
-  assert.match(step, /POSTBOX_BASE_REF: \$\{\{ inputs.base \}\}/);
-  const command = step
-    .split("        run: |\n")[1]
-    ?.replace(/^          /gm, "");
+  const step = parse(workflow).jobs.validate.steps.find(
+    (step) => step.name === "Full Node contract (reviewed recovery base)",
+  );
+  assert.equal(step.env.POSTBOX_BASE_REF, "${{ inputs.base }}");
+  const command = step.run;
   assert.ok(command, "recovery must validate before running check:full");
   assert.doesNotMatch(command, /\$\{\{/);
   // Replace only the external npm command: accepted input exits at this sentinel.

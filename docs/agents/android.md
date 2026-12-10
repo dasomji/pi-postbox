@@ -1,10 +1,10 @@
 # Android gotchas
 
 Start with the [install guide](../../apps/android/README.md) and
-[verification contract](verify.md). The app is independent of npm release identity:
-read `versionName`/`versionCode` in `app/build.gradle.kts` and the protocol package
-before reporting compatibility. Currently those are Android **0.6.5 (22)** and
-protocol **0.1.13**. A root npm patch does not automatically bump the APK.
+[verification toolbox](verify.md). Read Android identity in
+`apps/android/app/build.gradle.kts#defaultConfig` and protocol identity in
+`packages/protocol/src/index.ts#PROTOCOL_VERSION` before reporting compatibility;
+the root npm patch is independent (`scripts/version-management.mjs#setVersion`).
 
 ## Generated boundary and temporary Chat state
 
@@ -47,8 +47,8 @@ must cancel both watchdog and probe; late probes cannot change a new subscriptio
 suspendable stream I/O, with no socket/port ordering or wall-clock sleeps. Subscribe
 to replay=1 status flows before `start()` using `CoroutineStart.UNDISPATCHED`.
 
-`questionchat/QuestionChatHttpClient.kt` and `QuestionChatEventTransport.kt` own
-cancellable bounded I/O. `QuestionChatOwner.kt` alone owns selected-question
+`apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatHttpClient.kt#QuestionChatHttpClient` and `apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatEventTransport.kt#QuestionChatEventTransport` own
+cancellable bounded I/O. `apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatOwner.kt#QuestionChatOwner` alone owns selected-question
 bootstrap, snapshot/event sequencing, reconnect and stale-generation rejection.
 Open/buffer SSE before fetching the authoritative snapshot; reconnect must take a
 new snapshot before applying events. Keep this separate from the dashboard state
@@ -152,19 +152,19 @@ Physical-device TalkBack output still needs separate evidence.
 
 Chat transcript, composer, tools and rendered Markdown are in-memory state. They
 must not enter SavedState, preferences, diagnostics or the encrypted Question
-answer-draft store. `question/AndroidKeystoreQuestionDraftStore.kt` persists only
+answer-draft store. `apps/android/app/src/main/java/dev/pi/postbox/question/AndroidKeystoreQuestionDraftStore.kt#AndroidKeystoreQuestionDraftStore` persists only
 human answer drafts, excludes backups and degrades to in-memory editing on secure
 store failure. These are different privacy contracts.
 
 ## Markdown and IME
 
-`SafeMarkdown.kt` converts CommonMark into an app-owned finite model; Compose
+`apps/android/app/src/main/java/dev/pi/postbox/questionchat/SafeMarkdown.kt#SafeMarkdownParser` converts CommonMark into an app-owned finite model; Compose
 renders it with inert HTML, image alt text and allowlisted HTTP(S) links. Keep
 source/node/nesting/code limits, plain-text fallback and conflated off-main parsing.
 Do not add WebView or network image loading to Question Chat Markdown; Question
 image galleries have their own bounded loader/viewer.
 
-`QuestionChatUi.kt` bounds the transcript with a weighted `LazyColumn` and gives
+`apps/android/app/src/main/java/dev/pi/postbox/question/QuestionChatUi.kt#QuestionChatPanel` bounds the transcript with a weighted `LazyColumn` and gives
 the bottom composer one IME inset ownership path. Duplicating outer `imePadding`
 can double-consume space and push the composer out of view. Keep Send/Steer/Stop
 in accessible 48dp action slots, 48dp starter hit targets and explicit partial
@@ -183,13 +183,25 @@ Historical emulator/gallery tests and an ADR-recorded user confirmation do not
 prove this checkout's full release journey. Physical-device TalkBack, maximum-image
 memory use, rotation/Back/gestures, IME, notification permission/tray/tap routing and
 FCM delivery need explicit coverage with the exact tested build. Record any missing
-hardware/configuration as a coverage limit. On Coolify the only bootable
-emulator is the software (TCG) API 26 AVD; see
-[verification](verify.md#android-emulator-on-coolify) for its location, launch
-command and limits. It covers native journeys, but not IME, TalkBack or performance. Do not claim native History or rename
-parity until those destinations/operations exist. Plane follow-ups track the remaining
-work: **POSTBOX-2** covers native History and session metadata parity;
-**POSTBOX-3** covers cross-client and physical-device release evidence.
-**POSTBOX-5** tracks the web UI showing Connected/"Question resolved" during a server
-outage, found by L3 and predating this PR. **POSTBOX-4** tracks GitHub backlog
-reconciliation so earlier requests retain an explicit disposition.
+hardware/configuration as a coverage limit. Host capabilities must be checked live through T3 device tools; do not infer them
+from historical emulator runs. Check the actual destinations before claiming native feature parity; legacy
+follow-up ticket descriptions are not evidence of current behavior.
+
+## Enforcement references
+
+Server isolation/navigation: `apps/android/app/src/main/java/dev/pi/postbox/server/ConnectedInboxViewModel.kt#ConnectedInboxViewModel`.
+Liveness/probes: `apps/android/app/src/main/java/dev/pi/postbox/protocol/StateStreamWatchdog.kt#StateStreamWatchdog`,
+`apps/android/app/src/test/java/dev/pi/postbox/protocol/StateStreamLivenessTest.kt#StateStreamLivenessTest`,
+`apps/android/app/src/test/java/dev/pi/postbox/questionchat/QuestionChatLivenessTest.kt#QuestionChatLivenessTest`.
+Command retry/recovery/draft limits: `apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatOwner.kt#QuestionChatOwner`,
+`apps/android/app/src/test/java/dev/pi/postbox/questionchat/QuestionChatRecoveryTest.kt#QuestionChatRecoveryTest`.
+Suggested-option timers and focus: `apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatWorkspaceShell.kt#QuestionChatWorkspaceShell`,
+`apps/android/app/src/test/java/dev/pi/postbox/questionchat/QuestionChatWorkspaceShellTest.kt#QuestionChatWorkspaceShellTest`,
+`apps/android/app/src/androidTest/java/dev/pi/postbox/question/QuestionChatUiTest.kt#QuestionChatUiTest`.
+RAM/privacy boundary: `packages/server/test/androidChatRecoveryPrivacy.test.ts#describe`,
+`apps/android/app/src/test/java/dev/pi/postbox/question/QuestionWorkflowQuestionChatTest.kt#QuestionWorkflowQuestionChatTest`.
+Markdown and keyboard: `apps/android/app/src/test/java/dev/pi/postbox/questionchat/SafeMarkdownParserTest.kt#SafeMarkdownParserTest`,
+`apps/android/app/src/androidTest/java/dev/pi/postbox/question/QuestionChatImeGeometryTest.kt#QuestionChatImeGeometryTest`,
+`apps/android/app/src/androidTest/java/dev/pi/postbox/question/QuestionChatEvidenceCaptureTest.kt#QuestionChatEvidenceCaptureTest`.
+Emulator networking and hardware limitations require live host/device verification;
+they are not product guarantees.

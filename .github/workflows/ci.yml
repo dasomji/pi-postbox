@@ -55,6 +55,14 @@ jobs:
             exit 1
           fi
           npm run check:full -- --part node --base "$POSTBOX_BASE_REF"
+      - name: Upload Node check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-check-logs
+          path: .kitchen/logs/
+          include-hidden-files: true
+          if-no-files-found: ignore
 
   android:
     runs-on: ubuntu-latest
@@ -86,6 +94,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-reports
+          include-hidden-files: true
           path: |
+            .kitchen/logs/
             apps/android/app/build/reports
             apps/android/app/build/outputs/lint-results-debug.*

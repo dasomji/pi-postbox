@@ -371,10 +371,39 @@ Package-local autostart is a client recovery behavior for `write_question` and t
 - Treat `requestId`, `sessionId`, `machineId`, and `projectId` as stable protocol identifiers.
 - Handle unknown fields gracefully.
 - Use `/healthz` to confirm service and protocol version before relying on newer fields.
-- Package 0.5.40 uses protocol 0.1.13 and Android 0.6.5 (versionCode 22). Android 0.6.2 connects to several Postbox servers at once (unified inbox) and disables decisions for offline servers. Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
+- Package 0.5.41 uses protocol 0.1.13 and Android 0.6.5 (versionCode 22). Android 0.6.2 connects to several Postbox servers at once (unified inbox) and disables decisions for offline servers. Ordered Question image galleries and sticky workspace controls are preserved alongside fresh Question Chat and shared model/effort Settings. See [Question image galleries](question-images.md). Restart existing Pi sessions for the combined protocol and tool schema.
 - Question Chat uses `forkKind: "fresh"`. Legacy exact-fork manifests are discarded on recovery; update the server, extension and clients together.
 - Package version 0.2.6 retains protocol compatibility version 0.1.8 and updates Android 0.4.1 to submit the current Question revision required by the Answer endpoint. Package version 0.2.5 retains protocol compatibility version 0.1.8, prevents stale durable owner counts from hiding locally tracked open Questions in status surfaces, makes published package updates robust on npm 11, and prebuilds the shared protocol before clean-checkout test runs. Package version 0.2.3 retains protocol compatibility version 0.1.8 and adds validated npm Trusted Publishing from pushes to the main branch through GitHub Actions OIDC. Package version 0.2.2 retained protocol compatibility version 0.1.8 and changed release packaging metadata only. Package version 0.2.1 introduced protocol compatibility version 0.1.8, adds server-enforced bulk-read limits and paged status/history/owner envelopes, emits compact stateless cursors, and omits inactive owners by default. Matching extension/server/protocol builds are required. Package version 0.2.0 used protocol 0.1.7, merged Question creation and updates into the model-facing `write_question` tool, and extended create receipts with current content/ownership revisions and lifecycle status. Package version 0.1.9 used protocol 0.1.6 and required ambiguity on new Questions, simplified model-facing parent/expiry fields, renamed legacy option `meaning` to `impact`, removed top-level handoff context and per-option context, removed reconstructed Question Chat, and used exact-fork Chat only. Package version 0.1.8 added single-Question receipt disposition and suppressed autostart when exact live-profile identity proved that `/reload` retained an incompatible protocol dependency; a full Pi restart was then required. Package version 0.1.7 added compact recovery views, explicit exact-owner schemas, and a compact model-facing update schema.
 - V1 has no app-level authentication; restrict network reachability with Tailscale/lizardtail or an external auth proxy.
 - State-changing HTTP actions and extension WebSockets reject cross-origin browser requests unless the `Origin` host matches the Postbox service host. Node/Pi extension clients normally omit `Origin` and are accepted if they can reach the service.
 
 `GET /api/settings/models` returns `{ models: [{ id: "provider/model-id", name: "Model name" }] }` with the normal protocol-version envelope/header and `Cache-Control: no-store`. It freshly reads the server Pi configuration on every request and returns only authenticated available models; a catalog load failure returns HTTP 503 (`models_unavailable`), distinct from an empty catalog. This is an additive endpoint under protocol 0.1.12.
+
+## Enforcement references
+
+Schemas/limits: `packages/protocol/src/chat.ts#QuestionChatSnapshotSchema`,
+`packages/protocol/src/index.ts#PROTOCOL_VERSION`,
+`packages/protocol/src/images.ts#LocalQuestionImageSchema`.
+Durable migrations/concurrency/compact pagination: `packages/server/src/db/database.ts#runMigrations`,
+`packages/server/src/services/requestStore.ts#RequestStore`,
+`packages/server/src/services/paginationCursor.ts#decodePaginationCursor`,
+`packages/server/src/services/sessionStore.ts#SessionStore`.
+Chat correlation, lifecycle, heartbeat and recovery:
+`packages/server/src/services/questionChatRelay.ts#QuestionChatRelay`,
+`packages/extension/src/questionChatRuntime.ts#PiQuestionChatRuntimeAdapter`,
+`packages/server/test/questionChat.test.ts#describe`,
+`packages/server/test/questionChatRetry.test.ts#describe`.
+Extension writes/waits/registration: `packages/extension/src/index.ts#startRegistration`,
+`packages/extension/src/tools/writeQuestion.ts#toAskPostboxInput`,
+`packages/extension/test/postboxWaitContract.test.ts#describe`.
+HTTP routes/access and transport: `packages/server/src/app.ts#createPostboxApp`,
+`packages/server/test/security.test.ts#describe`,
+`packages/server/src/ws/extensionSocket.ts#registerExtensionSocket`.
+Identity: `packages/server/src/runtimeIdentity.ts#getServerRuntimeBuild`,
+`packages/extension/src/serverTargetResolver.ts#verifyHealth`.
+Finite limits, stale writes and owner transitions are also exercised by
+`packages/server/test/outputReductionTransport.test.ts#describe`,
+`packages/server/test/ownershipTransfer.test.ts#describe` and
+`packages/server/test/questionUpdates.test.ts#describe`.
+External clients' unknown-field compatibility and harness reload behavior remain
+integration requirements, not guarantees this server can enforce.

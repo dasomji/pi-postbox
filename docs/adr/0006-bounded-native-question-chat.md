@@ -44,3 +44,12 @@ rejected coupling to the dashboard stream and `okhttp-sse` without caller frame
 limits. The [polish report](https://github.com/dasomji/pi-postbox/blob/1529347528fda310869ed6221af2c136e589260d/IMPLEMENTATION_REPORT.md)
 rejected Stream's broader ecosystem/attachment/state model for this narrow app.
 These are scoped choices, not permanent bans on revisiting a dependency.
+
+## Enforcement
+
+Enforcement: `apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatOwner.kt#QuestionChatOwner`,
+`apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatEventTransport.kt#QuestionChatEventTransport`,
+`apps/android/app/src/main/java/dev/pi/postbox/questionchat/SafeMarkdown.kt#SafeMarkdownParser`,
+`apps/android/app/src/main/java/dev/pi/postbox/question/QuestionChatUi.kt#QuestionChatPanel`,
+`apps/android/app/src/test/java/dev/pi/postbox/questionchat/QuestionChatOwnerTest.kt#QuestionChatOwnerTest`,
+`apps/android/app/src/androidTest/java/dev/pi/postbox/question/QuestionChatImeGeometryTest.kt#QuestionChatImeGeometryTest`.
