@@ -75,7 +75,7 @@ not cancel its durable Question.
 
 Session identity and navigation: `packages/extension/src/index.ts#createPostboxNavigationGuard`,
 `packages/server/src/services/sessionStore.ts#SessionStore` and
-`packages/extension/test/lifecyclePreservationContract.test.ts#describe`.
+`packages/extension/test/lifecyclePreservationContract.test.ts#preserves reload identity while shutdown clears only ephemeral adapter resources`.
 Durable Question, owner, revision, gallery and Answer boundaries:
 `packages/server/src/services/requestStore.ts#RequestStore` and
 `packages/server/src/services/imageStore.ts#ImageStore`.

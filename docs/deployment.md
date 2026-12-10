@@ -454,15 +454,15 @@ CLI/defaults/exposure: `packages/server/src/cli.ts#parseCliOptions`,
 `packages/server/src/cli.ts#main`, `packages/server/src/tailscaleServe.ts#exposePostboxWithTailscale`.
 Supervisor rendering/ownership/Node paths: `packages/server/src/service.ts#renderService`,
 `packages/server/src/service.ts#preferredServiceNodePath`,
-`packages/server/test/service.test.ts#describe`.
+`packages/server/test/service.test.ts#refuses foreign files unless forced and never follows a service-file symlink`.
 Autostart and profile isolation: `packages/extension/src/autostart.ts#ensurePostboxServerAutostarted`,
 `packages/extension/src/serverProfile.ts#resolveServerProfile` and
-`packages/server/test/profileIsolation.integration.test.ts#describe`.
+`packages/server/test/profileIsolation.integration.test.ts#keeps production and checkout development ports, databases, metadata, state, and shutdown isolated`.
 Shutdown: `packages/server/src/shutdown.ts#createShutdownHandler`,
-`packages/server/test/shutdown.integration.test.ts#describe`.
+`packages/server/test/shutdown.integration.test.ts#drains state/Chat SSE, pending Chat HTTP and extension waits before closing SQLite`.
 Identity and static snapshots: `packages/server/src/runtimeIdentity.ts#getServerRuntimeBuild`,
 `packages/server/src/staticAssets.ts#snapshotUiAssets`.
-Public packaging/native addon validation: `packages/server/test/packageDocs.test.ts#describe`.
+Public packaging/native addon validation: `packages/server/test/packageDocs.test.ts#packs the combined runtime without local Pi/cache/secret files`.
 Supervisor commands, host paths and npm lifecycle behavior are operator examples,
 not verified live installation state. Check local paths/tool behavior before use.
 Release health/rollback: [release guide](agents/release.md).

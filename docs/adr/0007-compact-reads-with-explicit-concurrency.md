@@ -44,6 +44,6 @@ and semantics remain in [protocol.md](../protocol.md).
 Enforcement: `packages/server/src/services/requestStore.ts#RequestStore`,
 `packages/server/src/services/paginationCursor.ts#decodePaginationCursor`,
 `packages/server/src/services/sessionStore.ts#SessionStore`,
-`packages/server/test/outputReductionTransport.test.ts#describe`,
-`packages/server/test/questionDiscovery.test.ts#describe` and
-`packages/server/test/ownershipTransfer.test.ts#describe`.
+`packages/server/test/outputReductionTransport.test.ts#carries compact batches, explicit full views, event history, and pending Answer results`,
+`packages/server/test/questionDiscovery.test.ts#returns compact Question controls by default and complete content only when explicitly requested` and
+`packages/server/test/ownershipTransfer.test.ts#uses expected-owner compare-and-swap so exactly one racing takeover wins`.

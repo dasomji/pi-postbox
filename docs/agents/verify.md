@@ -11,7 +11,7 @@ one result line and stores full stdout/stderr in ignored `.kitchen/logs/` throug
 `scripts/run-logged.mjs#child`. Nested checks stream into the owning log. On failure,
 read the reported log before retrying. Logs may contain synthetic fixture data;
 review before sharing. The wrapper preserves nonzero status and forwards interrupts
-so child teardown can finish (`scripts/test/run-logged.test.mjs#test`).
+so child teardown can finish (`scripts/test/run-logged.test.mjs#SIGINT is forwarded and the wrapper waits for child cleanup`).
 
 | Check | Command | Coverage / when | Rough runtime / full log volume |
 | --- | --- | --- | --- |
@@ -56,8 +56,8 @@ Use a meaningful PR target for `--base`; CI main pushes use `--push` with the ex
 previous push SHA. Invalid/self/empty comparisons fail closed. For indexed work,
 `node scripts/check-protocol-discipline.mjs --staged` compares index to HEAD.
 Enforcement: `scripts/check-protocol-discipline.mjs#comparison`,
-`scripts/test/check-full.test.mjs#test` and
-`packages/server/test/protocolDiscipline.test.ts#describe`.
+`scripts/test/check-full.test.mjs#full contract rejects empty and option-shaped comparison values before gates` and
+`packages/server/test/protocolDiscipline.test.ts#rejects a health fixture/server package version mismatch independently of protocol version`.
 
 Ubuntu CI runs full Node and Android partitions for PRs and main pushes
 (`.github/workflows/ci.yml#validate`, `.github/workflows/ci.yml#android`).
@@ -83,7 +83,7 @@ stale writes, reconnect/restart, galleries, legacy migrations and fake-adapter C
 then verifies PID and storage cleanup. SIGINT/SIGTERM share teardown; SIGKILL cannot
 clean up. Inspect only the fixture's reported paths/PIDs after interruption.
 Enforcement: `scripts/smoke-postbox.mjs#main`, `scripts/smoke-postbox.mjs#cleanup`,
-`scripts/test/smoke-teardown.test.mjs#test`.
+`scripts/test/smoke-teardown.test.mjs#interrupting the real smoke removes its server/state and leaves default home data untouched`.
 
 Device usability, visual interaction, real tailnet reachability, physical-device
 TalkBack/IME/notification routing and real model/push-provider delivery are absent

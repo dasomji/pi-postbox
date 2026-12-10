@@ -21,5 +21,5 @@ Sources: [original product boundary](https://github.com/dasomji/pi-postbox/blob/
 This does not prohibit extension-host recovery of its own private Chat session.
 
 Enforcement: `packages/server/src/services/questionChatRelay.ts#QuestionChatRelay`,
-`packages/server/test/questionChat.test.ts#describe` and
+`packages/server/test/questionChat.test.ts#relays private tool activity but does not add Chat transcript or tool data to durable state after cleanup` and
 `packages/extension/src/questionChatRuntime.ts#PiQuestionChatRuntimeAdapter`.

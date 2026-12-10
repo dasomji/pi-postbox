@@ -104,8 +104,8 @@ Input limits and preparation: `packages/protocol/src/images.ts#LocalQuestionImag
 Sanitization, staging, durability and retention:
 `packages/server/src/services/imageStore.ts#ImageStore`,
 `packages/server/src/services/requestStore.ts#RequestStore`,
-`packages/server/test/questionImages.integration.test.ts#describe`,
-`packages/server/test/mediaDurability.integration.test.ts#describe`.
+`packages/server/test/questionImages.integration.test.ts#creates ordered formats, replays without local files, revises atomically, preserves history and survives restart`,
+`packages/server/test/mediaDurability.integration.test.ts#keeps every immutable gallery, ID, bytes and cache validators across SIGKILL on the same state directory`.
 Media responses: `packages/server/src/routes/imageRoutes.ts#registerImageRoutes`.
 Client behavior: `apps/web/src/components/QuestionGallery.svelte#images`,
 `apps/android/app/src/main/java/dev/pi/postbox/question/QuestionGallery.kt#QuestionGallery`.

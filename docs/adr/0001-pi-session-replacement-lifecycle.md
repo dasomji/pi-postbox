@@ -19,10 +19,10 @@ Only the explicit `wait_for_postbox` tool blocks, publishes `waiting_for_postbox
 ## Enforcement
 
 Session navigation and shutdown enforcement: `packages/extension/src/index.ts#createPostboxNavigationGuard`,
-`packages/extension/test/lifecyclePreservationContract.test.ts#describe` and
+`packages/extension/test/lifecyclePreservationContract.test.ts#preserves reload identity while shutdown clears only ephemeral adapter resources` and
 `packages/server/src/services/sessionStore.ts#SessionStore`.
 Durable transitions and explicit waiting: `packages/server/src/services/requestStore.ts#RequestStore`,
-`packages/extension/test/postboxWaitContract.test.ts#describe` and
-`packages/extension/test/answerNotificationInbox.test.ts#describe`.
+`packages/extension/test/postboxWaitContract.test.ts#retains each configured runnable slot until its waiting child wakes or is cancelled` and
+`packages/extension/test/answerNotificationInbox.test.ts#serializes concurrent inbox writers without clobbering extension config`.
 The instruction to wait only after exhausting independent work is agent workflow
 policy; the product cannot inspect that condition.

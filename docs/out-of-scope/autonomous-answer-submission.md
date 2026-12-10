@@ -21,4 +21,4 @@ Sources: [accepted Chat boundary](https://github.com/dasomji/pi-postbox/blob/152
 Enforcement: `packages/extension/src/questionChatRuntime.ts#isQuestionChatTool`,
 `packages/extension/src/repositoryEvidenceTools.ts#REPOSITORY_EVIDENCE_TOOL_NAMES`,
 `packages/server/src/services/requestStore.ts#RequestStore` and
-`packages/server/test/requestStoreProposal.test.ts#describe`.
+`packages/server/test/requestStoreProposal.test.ts#atomically appends an authoritative, answerable option without persisting Chat internals`.

@@ -203,7 +203,7 @@ curl <printed-url>/healthz
 ## Enforcement references
 
 CLI flags, defaults and status: `packages/server/src/cli.ts#parseCliOptions`,
-`packages/server/src/cli.ts#main` and `packages/server/test/cli.test.ts#describe`.
+`packages/server/src/cli.ts#main` and `packages/server/test/cli.test.ts#uses stable production defaults with package and content-specific runtime identity`.
 Serve: `packages/server/src/tailscaleServe.ts#exposePostboxWithTailscale`.
 Extension configuration and profiles: `packages/extension/src/config.ts#defaultConfigPath`,
 `packages/extension/src/serverProfile.ts#resolveServerProfile`,
@@ -211,7 +211,7 @@ Extension configuration and profiles: `packages/extension/src/config.ts#defaultC
 `packages/extension/src/index.ts#createWaitForPostboxTool`.
 Push configuration: `packages/server/src/services/pushStore.ts#PushStore`,
 `packages/server/src/services/fcmSender.ts#FcmSender` and
-`packages/server/test/pushRoutes.test.ts#describe`.
+`packages/server/test/pushRoutes.test.ts#generates and persists a browser push public key across restarts using the same database`.
 Health: `packages/server/src/runtimeIdentity.ts#getServerRuntimeBuild`.
 External npm lifecycle behavior is a limitation of the installed npm version;
 `packages/server/test/packageDocs.test.ts#readDryRunPackPaths` checks local packaging.

@@ -51,7 +51,7 @@ surface (`scripts/copy-web-to-server.mjs#webDist`, `scripts/dev.mjs#start`).
 The CLI serves a verified per-process UI snapshot rather than changing files under
 an older process. When debugging stale UI or leaked snapshots, inspect
 `packages/server/src/staticAssets.ts#snapshotUiAssets` and
-`packages/server/test/staticAssets.integration.test.ts#describe`.
+`packages/server/test/staticAssets.integration.test.ts#keeps its original UI after build output replacement (explicit override: %s)`.
 Do not treat an older process's result as proof of this build.
 
 Bump the project version once per PR relative to its base; bump again if already

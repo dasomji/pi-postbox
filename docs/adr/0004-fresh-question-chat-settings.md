@@ -26,7 +26,7 @@ keyboard behavior on a physical device on 2026-09-10. This is not proof for a ne
 
 Fresh context/recovery/model selection: `packages/extension/src/questionChatRuntime.ts#PiQuestionChatRuntimeAdapter`,
 `packages/extension/src/questionChatRecoveryStore.ts#QuestionChatRecoveryStore` and
-`packages/extension/test/questionChatRuntime.test.ts#describe`.
+`packages/extension/test/questionChatRuntime.test.ts#creates one fresh question-only session without reading the source or spending model capacity`.
 Shared defaults, optimistic revision and model catalog:
 `packages/server/src/services/settingsStore.ts#SettingsStore`,
 `packages/server/src/services/modelCatalog.ts#loadAvailableChatModels`,

@@ -42,4 +42,4 @@ remain history, not the current precedence contract.
 Enforcement: `packages/extension/src/serverProfile.ts#resolveServerProfile`,
 `packages/extension/src/serverTargetResolver.ts#verifyHealth`,
 `scripts/dev.mjs#choosePort` and
-`packages/server/test/profileIsolation.integration.test.ts#describe`.
+`packages/server/test/profileIsolation.integration.test.ts#keeps production and checkout development ports, databases, metadata, state, and shutdown isolated`.

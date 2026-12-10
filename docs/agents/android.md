@@ -198,7 +198,7 @@ Command retry/recovery/draft limits: `apps/android/app/src/main/java/dev/pi/post
 Suggested-option timers and focus: `apps/android/app/src/main/java/dev/pi/postbox/questionchat/QuestionChatWorkspaceShell.kt#QuestionChatWorkspaceShell`,
 `apps/android/app/src/test/java/dev/pi/postbox/questionchat/QuestionChatWorkspaceShellTest.kt#QuestionChatWorkspaceShellTest`,
 `apps/android/app/src/androidTest/java/dev/pi/postbox/question/QuestionChatUiTest.kt#QuestionChatUiTest`.
-RAM/privacy boundary: `packages/server/test/androidChatRecoveryPrivacy.test.ts#describe`,
+RAM/privacy boundary: `packages/server/test/androidChatRecoveryPrivacy.test.ts#has no retry data routes into durable drafts, settings, push, notifications or server storage`,
 `apps/android/app/src/test/java/dev/pi/postbox/question/QuestionWorkflowQuestionChatTest.kt#QuestionWorkflowQuestionChatTest`.
 Markdown and keyboard: `apps/android/app/src/test/java/dev/pi/postbox/questionchat/SafeMarkdownParserTest.kt#SafeMarkdownParserTest`,
 `apps/android/app/src/androidTest/java/dev/pi/postbox/question/QuestionChatImeGeometryTest.kt#QuestionChatImeGeometryTest`,

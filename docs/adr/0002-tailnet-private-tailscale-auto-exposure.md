@@ -13,5 +13,5 @@ Postbox now owns a narrow Tailscale Serve integration rather than requiring an e
 ## Enforcement
 
 Enforcement: `packages/server/src/tailscaleServe.ts#exposePostboxWithTailscale`,
-`packages/server/test/tailscaleServe.test.ts#describe` and
+`packages/server/test/tailscaleServe.test.ts#does not overwrite an existing mapping for a different local target` and
 `packages/server/src/cli.ts#main`.

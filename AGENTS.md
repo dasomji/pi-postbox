@@ -8,7 +8,7 @@
 - [ADRs](docs/adr/) and [out of scope](docs/out-of-scope/): decisions and non-goals.
 - [README](README.md), [configuration](docs/configuration.md) and [deployment](docs/deployment.md): product/operator contracts.
 
-Kitchen contract: v0
+Kitchen contract: v1
 
 <!-- prettier-ignore-start -->
 

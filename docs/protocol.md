@@ -391,19 +391,19 @@ Durable migrations/concurrency/compact pagination: `packages/server/src/db/datab
 Chat correlation, lifecycle, heartbeat and recovery:
 `packages/server/src/services/questionChatRelay.ts#QuestionChatRelay`,
 `packages/extension/src/questionChatRuntime.ts#PiQuestionChatRuntimeAdapter`,
-`packages/server/test/questionChat.test.ts#describe`,
-`packages/server/test/questionChatRetry.test.ts#describe`.
+`packages/server/test/questionChat.test.ts#relays private tool activity but does not add Chat transcript or tool data to durable state after cleanup`,
+`packages/server/test/questionChatRetry.test.ts#retries the same command after command_timeout and retains its accepted outcome`.
 Extension writes/waits/registration: `packages/extension/src/index.ts#startRegistration`,
 `packages/extension/src/tools/writeQuestion.ts#toAskPostboxInput`,
-`packages/extension/test/postboxWaitContract.test.ts#describe`.
+`packages/extension/test/postboxWaitContract.test.ts#retains each configured runnable slot until its waiting child wakes or is cancelled`.
 HTTP routes/access and transport: `packages/server/src/app.ts#createPostboxApp`,
-`packages/server/test/security.test.ts#describe`,
+`packages/server/test/security.test.ts#rejects cross-origin state-changing HTTP actions while allowing same-origin actions`,
 `packages/server/src/ws/extensionSocket.ts#registerExtensionSocket`.
 Identity: `packages/server/src/runtimeIdentity.ts#getServerRuntimeBuild`,
 `packages/extension/src/serverTargetResolver.ts#verifyHealth`.
 Finite limits, stale writes and owner transitions are also exercised by
-`packages/server/test/outputReductionTransport.test.ts#describe`,
-`packages/server/test/ownershipTransfer.test.ts#describe` and
-`packages/server/test/questionUpdates.test.ts#describe`.
+`packages/server/test/outputReductionTransport.test.ts#carries compact batches, explicit full views, event history, and pending Answer results`,
+`packages/server/test/ownershipTransfer.test.ts#uses expected-owner compare-and-swap so exactly one racing takeover wins` and
+`packages/server/test/questionUpdates.test.ts#appends revisions under a stable ID and atomically rejects stale agent and browser writes`.
 External clients' unknown-field compatibility and harness reload behavior remain
 integration requirements, not guarantees this server can enforce.
