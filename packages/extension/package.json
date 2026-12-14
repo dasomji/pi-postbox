@@ -33,8 +33,8 @@
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@pi-postbox/protocol": "0.5.40",
-    "typebox": "^1.1.38",
-    "ws": "^8.23.0"
+    "typebox": "^1.4.9",
+    "ws": "^8.23.2"
   },
   "pi": {
     "extensions": [
