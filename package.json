@@ -1,6 +1,6 @@
 {
   "name": "@wienerberliner/pi-postbox",
-  "version": "0.5.40",
+  "version": "0.5.41",
   "description": "Pi Postbox extension and web service for remote human decision handoffs.",
   "license": "MIT",
   "type": "module",
@@ -97,5 +97,10 @@
     "web-push": "^3.6.7",
     "ws": "^8.23.0",
     "zod": "^3.24.1"
+  },
+  "overrides": {
+    "jsdom": {
+      "parse5": "8.1.1"
+    }
   }
 }
